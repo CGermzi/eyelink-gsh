@@ -19,9 +19,15 @@ const ctx = { ...gas, console: { ...console, error() {} }, Date: FakeDate, JSON,
 vm.createContext(ctx);
 for (const f of ['backend/shared.js', 'backend/Code.js']) vm.runInContext(fs.readFileSync(path.join(__dirname, '..', f), 'utf8'), ctx);
 
+const post = (action, data = {}) => JSON.parse(ctx.doPost({ postData: { contents: JSON.stringify({ action, ...data }) } }).body);
+// sign-ups fetch their emailed code first, like a real user would (pass code: null to skip)
 const call = (action, data = {}) => {
-  const out = JSON.parse(ctx.doPost({ postData: { contents: JSON.stringify({ action, ...data }) } }).body);
-  return out;
+  if (action === 'signup' && data.code === undefined && /@/.test(data.email || '')) {
+    post('signupCode', { email: data.email });
+    const mail = gas.outbox.filter(x => x.to === String(data.email).trim().toLowerCase() && /sign-up code/.test(x.subject)).at(-1);
+    if (mail) data = { ...data, code: mail.body.match(/\d{6}/)[0] };
+  }
+  return post(action, data);
 };
 const ok = (action, data) => { const r = call(action, data); assert(!r.error, action + ': ' + r.error); return r; };
 const fails = (action, data, re) => { const r = call(action, data); assert(r.error && re.test(r.error), action + ' should fail ' + re + ' got ' + JSON.stringify(r)); };
@@ -42,10 +48,16 @@ assert.deepStrictEqual(gas.sheets.Log.rows[0], [...ctx.TABS.Log], 'columns added
 assert.deepStrictEqual(gas.sheets.Roster.rows[0], ['email', 'date'], 'reordered with data: left alone');
 gas.sheets.Log.rows.pop(); gas.sheets.Roster.rows = [ctx.TABS.Roster];
 
+// --- email code at sign-up ---
+fails('signup', { name: 'N', surname: 'C', email: 'nocode@example.com', phone: '0820000009', password: 'password1', institution: 'a', profession: 'b', code: null }, /expired/);
+post('signupCode', { email: 'nocode@example.com' });
+fails('signup', { name: 'N', surname: 'C', email: 'nocode@example.com', phone: '0820000009', password: 'password1', institution: 'a', profession: 'b', code: '000000' }, /Wrong email code/);
+
 // --- accounts ---
 const owner = ok('signup', { name: 'Casper', surname: 'G', email: 'Owner@Example.com', phone: '082 000 0001', password: 'password1' }).token;
 const opt = ok('signup', { name: 'Olive', surname: 'Optom', email: 'optom@example.com', phone: '0820000002', password: 'password2', institution: 'Spec Savers Obs', profession: 'Optometrist', hpcsa: 'OP123' }).token;
-fails('signup', { name: 'X', surname: 'Y', email: 'optom@example.com', phone: '0820000003', password: 'password2', institution: 'a', profession: 'b' }, /already exists/);
+fails('signup', { name: 'X', surname: 'Y', email: 'optom@example.com', phone: '0820000003', password: 'password2', institution: 'a', profession: 'b' }, /expired/);
+assert(/already have an EyeLink/.test(gas.outbox.at(-1).body), 'existing email is told to log in instead');
 assert(ok('signup', { name: 'Reg', surname: 'Istrar', email: 'reg@example.com', phone: '0820000004', password: 'password3', staffRole: 'registrar' }).pending);
 assert(ok('signup', { name: 'Mo', surname: 'Officer', email: 'mo@example.com', phone: '0820000005', password: 'password4', staffRole: 'mo' }).pending);
 assert(ok('login', { email: 'reg@example.com', password: 'password3' }).pending, 'pending cannot log in');
@@ -153,6 +165,29 @@ assert(/ACCEPTED/.test(ok('open', { token: opt, id: refId }).msgs.at(-1).text));
 assert.strictEqual(ok('search', { token: mo, q: 'patient' }).refs.length, 1);
 assert.strictEqual(ok('search', { token: opt, q: 'patient' }).refs.length, 1);
 
+// first responder recorded for registrar stats
+assert(/Consultant|Registrar/.test(rows('Referrals')[0].firstResponder), 'first responder saved');
+
+// demo mode: any account can send to all staff at any hour; any doctor can reply; kept out of stats
+const nightAt = clock.now;
+at('2026-12-01T23:30:00');
+fails('submitReferral', { token: mo, data: { ...base, eyeR: [], eyeL: [] } }, /staff cannot send/);
+fails('setDemo', { token: reg, on: true }, /Consultants only/);
+ok('setDemo', { token: owner, on: true });
+assert(statusNow().demo && !statusNow().online, 'demo on while offline');
+const moFile = ok('uploadFile', { token: mo, name: 'r.jpg', mime: 'image/jpeg', data: Buffer.from('m').toString('base64') }).file;
+ok('saveDraft', { token: mo, data: {} });
+const demoId = ok('submitReferral', { token: mo, data: { ...base, eyeR: [moFile], eyeL: [moFile] } }).id;
+assert.strictEqual(rows('Referrals').find(x => x.id === demoId).demo, 'yes');
+const regDemo = ok('open', { token: reg, id: demoId });
+assert(regDemo.can.message && regDemo.can.outcome, 'any doctor can reply to a demo referral');
+ok('sendMessage', { token: reg, id: demoId, text: 'Demo reply' });
+assert(!ok('stats', { token: owner }).refs.some(x => x.reason === base.reason && x.oncall && /offline/.test(x.oncall)), 'demo referral not in stats');
+ok('setDemo', { token: owner, on: false });
+assert(!statusNow().demo);
+fails('saveDraft', { token: opt, data: { patientName: 'x' } }, /not receiving/);
+clock.now = nightAt; ctx.cache_().remove('status');
+
 // involvement, archive, on-call recorded, stats
 ref = rows('Referrals')[0];
 assert(/Registrar/.test(ref.oncall), 'on-call doctor at submission recorded');
@@ -170,7 +205,8 @@ ok('archive', { token: reg, id: refId, on: false });
 assert(!ok('sync', { token: reg }).refs.find(x => x.id === refId).archived, 'unarchive');
 fails('stats', { token: reg }, /Consultants only/);
 const st1 = ok('stats', { token: owner });
-assert.strictEqual(st1.refs.length, 1);
+assert.strictEqual(st1.refs.length, 1, 'demo referral excluded');
+assert(st1.refs[0].firstResponder, 'stats carry the first responder');
 assert(st1.refs[0].firstResponseAt && st1.refs[0].profession === 'Optometrist' && /Registrar/.test(st1.refs[0].oncall));
 assert(!('patientName' in st1.refs[0]) && !('idNumber' in st1.refs[0]), 'no patient identifiers in stats');
 assert(st1.users.length >= 4 && st1.log.every(l => l.action !== 'viewed referral'));

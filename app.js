@@ -179,6 +179,7 @@ function Header({ d, hash }) {
         ${st.online ? 'Receiving' : 'Offline'}${st.online && staff ? ' · ' + st.oncall.name.split(' (')[0] : ''}
       </a>
     </div>
+    ${st.demo && html`<div class="demo-bar">DEMO MODE: anyone can send test referrals to all staff, at any hour</div>`}
     <nav>
       ${tab('', 'Referrals', d.refs.filter(r => r.unread).length)}
       ${staff && tab('#/oncall', 'On call')}
@@ -195,7 +196,7 @@ function Item({ r }) {
   return html`<a class=${'item' + (isEsc(r) ? ' esc' : '')} href=${'#/r/' + r.id}>
     <i class=${'dot ' + r.triage}></i>
     <div class="grow">
-      <div class="row"><b>${r.patient}</b><small class="muted">${fmt(r.lastMsgAt || r.created)}</small></div>
+      <div class="row"><b>${r.patient}${r.demo ? html` <span class="demo-tag">DEMO</span>` : ''}</b><small class="muted">${fmt(r.lastMsgAt || r.created)}</small></div>
       <div class="muted ell">${r.reason}</div>
       <div class="row"><small>${isEsc(r) ? html`<b class="red-t">Unanswered ${Math.floor((Date.now() - r.created) / 60000)} min</b>` : STATUS_LABEL[r.status]}${r.assignee ? ' · ' + r.assignee.split(' (')[0] : ''}</small>
         ${r.unread && html`<b class="badge">new</b>`}</div>
@@ -236,7 +237,7 @@ function List({ d }) {
     const refs = d.refs.filter(r => r.archived === p.arch).sort(SORTS.activity);
     return html`<main>
       ${!d.status.online && html`<div class="alert">${withTel(d.status.message)}</div>`}
-      ${d.status.online || draftOk
+      ${d.status.online || d.status.demo || draftOk
         ? html`<a class="btn big" href="#/new">${draft && draft.startedAt ? 'Continue draft referral' : '+ New referral'}</a>`
         : html`<button class="btn big" disabled>Not accepting referrals</button>`}
       ${seg('arch', [[false, 'Active', unread(d.refs.filter(r => !r.archived))], [true, 'Archived']])}
@@ -258,6 +259,7 @@ function List({ d }) {
   const waiting = d.refs.filter(r => STATUS_FILTERS.unreplied(r)).length;
 
   return html`<main>
+    ${d.status.demo && html`<a class="btn big" href="#/new">+ New demo referral</a>`}
     ${seg('tab', [['mine', 'My patients', unread(d.refs.filter(r => r.mine && !r.archived))], ['practice', 'Practice patients', waiting]])}
     <form class="search" onSubmit=${searchOld}>
       <input type="search" placeholder="Search name, ID, folder no., referrer…" value=${p.q} onInput=${e => { upd({ q: e.target.value }); setOlder(null); }} />
@@ -406,7 +408,7 @@ function NewReferral({ d, sync }) {
 
   if (!data) return html`<main class="center muted">Loading…</main>`;
   const online = d.status.online, within = startedAt && Date.now() - startedAt < 864e5;
-  if (!online && !within) return html`<main><div class="alert">${withTel(d.status.message)}</div>
+  if (!online && !d.status.demo && !within) return html`<main><div class="alert">${withTel(d.status.message)}</div>
     ${startedAt && html`<p>Your draft is older than 24 hours and can't be sent while referrals are offline.</p>
       <button class="btn alt" onClick=${() => api('discardDraft').then(() => go(''))}>Discard draft</button>`}</main>`;
 
@@ -757,6 +759,11 @@ function OnCall({ d, sync }) {
           <button class="btn alt" disabled=${busy}>Force offline</button>
         </form>`)}
 
+    ${me.role === 'consultant' && html`<div class="card">
+      <h3>Demo mode (temporary)</h3>
+      <p><small>While on, <b>any account</b> (staff too) can send referrals at <b>any hour</b>, every staff account is notified, and any doctor can reply. Demo referrals are tagged DEMO and left out of the statistics.</small></p>
+      <button type="button" class=${'btn ' + (st.demo ? 'alt' : '')} disabled=${busy} onClick=${() => act('setDemo', { on: !st.demo })}>${st.demo ? 'Turn demo mode off' : 'Turn demo mode on'}</button>
+    </div>`}
     <p class="muted"><small>Rostered doctors go on call automatically at 08:00 (Roster tab in the sheet). Everyone goes off call at 16:00, on weekends and on public holidays.</small></p>
   </main>`;
 }
@@ -776,6 +783,47 @@ const topN = (rows, n) => rows.length <= n ? rows : [...rows.slice(0, n), ['Othe
 const monday = t => { const d = new Date(t); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - (d.getDay() + 6) % 7); return d.getTime(); };
 const shortDate = t => new Date(t).toLocaleDateString('en-ZA', { day: 'numeric', month: 'short' });
 const respMin = r => (r.firstResponseAt - r.created) / 60000;
+const p90 = a => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); return s[Math.ceil(0.9 * s.length) - 1]; };
+const isReg = n => /\((Registrar|Medical Officer)\)$/.test(n || '');
+const isLate = r => !!TARGET_MIN[r.triage] && (!r.firstResponseAt || respMin(r) > TARGET_MIN[r.triage]);   // no reply counts as late
+const GRADE_MIN_N = 5;   // fewer timed referrals than this: no grade yet
+const grade = (ok, n) => n < GRADE_MIN_N ? null : (ok / n >= 0.9 ? 'A' : ok / n >= 0.75 ? 'B' : ok / n >= 0.6 ? 'C' : ok / n >= 0.4 ? 'D' : 'E');
+const GRADE_TONE = { A: 'good', B: 'good', C: 'warn', D: 'bad', E: 'bad' };
+
+// One registrar's on-call record: referrals that arrived while they were on call, plus help given on others' shifts.
+function regStats(R, name) {
+  const g = R.filter(r => r.oncall === name), timed = g.filter(r => TARGET_MIN[r.triage]), red = g.filter(r => r.triage === 'red');
+  const answered = g.filter(r => r.firstResponseAt);
+  return {
+    name, n: g.length, replied: answered.length, self: g.filter(r => r.firstResponder === name).length,
+    tN: timed.length, tOk: timed.filter(r => !isLate(r)).length, late: timed.filter(isLate).length,
+    med: median(answered.map(respMin)), slow: p90(answered.map(respMin)),
+    red: red.length, redOk: red.filter(r => r.firstResponseAt && respMin(r) <= 15).length,
+    unanswered: g.length - answered.length, esc: g.filter(r => r.escalatedAt).length,
+    open24: g.filter(r => r.status === 'sent' && Date.now() - r.created > 864e5).length,
+    outcomes: R.filter(r => r.assignee === name).length, helped: R.filter(r => r.firstResponder === name && r.oncall !== name).length
+  };
+}
+
+function RegCard({ x, others }) {
+  const gr = grade(x.tOk, x.tN), vs = (a, b, oa, ob) => html`${pct(a, b)} <small class="muted">(others ${pct(oa, ob)})</small>`;
+  return html`<div class="regcard">
+    <div class="row"><b>${x.name.split(' (')[0]}</b>
+      ${gr ? html`<span class=${'grade ' + GRADE_TONE[gr]} title="Grade from % replied within the triage target">${gr}</span>`
+        : html`<small class="muted">too few to grade</small>`}</div>
+    <dl>
+      <dt>On call for</dt><dd>${x.n} referral${x.n === 1 ? '' : 's'}</dd>
+      <dt>Within target</dt><dd>${vs(x.tOk, x.tN, others.tOk, others.tN)}</dd>
+      <dt>Replied</dt><dd>${vs(x.replied, x.n, others.replied, others.n)}</dd>
+      <dt>Answered themself</dt><dd>${vs(x.self, x.n, others.self, others.n)}</dd>
+      <dt>Reply time</dt><dd>median ${dur(x.med)} · slowest 10% ${dur(x.slow)}</dd>
+      <dt>RED ≤ 15 min</dt><dd>${x.red ? x.redOk + ' of ' + x.red : '–'}</dd>
+      <dt>Tardiness</dt><dd>${x.late} late · ${x.unanswered} unanswered · ${x.esc} escalated · ${x.open24} open > 24 h</dd>
+      <dt>Helpfulness</dt><dd>${x.outcomes} outcomes given · helped ${x.helped}× when not on call</dd>
+    </dl>
+  </div>`;
+}
+
 
 function Bars({ rows, total }) {   // ranked horizontal bars, one hue; value at the tip, share in the tooltip
   if (!rows.length) return html`<p class="muted">No data.</p>`;
@@ -822,11 +870,13 @@ function Stats() {
   const hours = Array.from({ length: 24 }, (_, h) => [String(h).padStart(2, '0'), R.filter(r => new Date(r.created).getHours() === h).length]);
   const dows = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((n, i) => [n, R.filter(r => (new Date(r.created).getDay() + 6) % 7 === i).length]);
 
-  // on-call performance: grouped by who was on call when the referral arrived
-  const oncall = tally(R, 'oncall').map(([name]) => {
-    const g = R.filter(r => (r.oncall || 'Unknown') === name), gr = g.filter(r => r.firstResponseAt), red = g.filter(r => r.triage === 'red');
-    return { name, n: g.length, resp: gr.length, med: median(gr.map(respMin)), red: red.length, redOk: red.filter(r => r.firstResponseAt && respMin(r) <= 15).length };
-  });
+  // registrar / MO performance: graded on replies within the triage target, compared with all the other registrars pooled
+  const regNames = [...new Set(R.flatMap(r => [r.oncall, r.firstResponder, r.assignee]).filter(isReg))];
+  const regs = regNames.map(n => regStats(R, n));
+  const pool = list => list.reduce((a, x) => { for (const k of ['n', 'replied', 'self', 'tN', 'tOk']) a[k] += x[k]; return a; }, { n: 0, replied: 0, self: 0, tN: 0, tOk: 0 });
+  const rate = x => x.tN ? x.tOk / x.tN : 2;   // ungraded last
+  regs.sort((a, b) => rate(a) - rate(b) || b.n - a.n);
+  const team = pool(regs);
   const answered = tally(R.filter(r => r.assignee), 'assignee').map(([name, n]) => ({
     name, n, acc: R.filter(r => r.assignee === name && r.status === 'accepted').length, adv: R.filter(r => r.assignee === name && r.status === 'advised').length
   }));
@@ -847,6 +897,16 @@ function Stats() {
       ${Tile('Sent while offline', offline.length, pct(offline.length, R.length) + ' (24 h drafts)')}
     </div>
 
+    <section class="card"><h3>Registrar performance</h3>
+      <small class="muted">Each referral counts for whoever was on call when it arrived. Grade = % replied within the triage target
+        (RED 15 min, ORANGE 3 h, YELLOW 6 h; no reply counts as late): A ≥ 90%, B ≥ 75%, C ≥ 60%, D ≥ 40%, E below. Needs attention first.</small>
+      <div class="tiles">
+        ${Tile('Team within target', pct(team.tOk, team.tN), team.tOk + ' of ' + team.tN)}
+        ${Tile('On-call answered themself', pct(team.self, team.n), 'rest picked up by colleagues')}
+      </div>
+      ${regs.length ? regs.map(x => html`<${RegCard} x=${x} others=${pool(regs.filter(o => o !== x))} />`) : html`<p class="muted">No registrar data in this period yet.</p>`}
+    </section>
+
     <section class="card"><h3>Triage</h3>
       <div class="segbar">${TRIAGE.map(c => tri[c].length ? html`<i class=${c} style=${{ flex: tri[c].length }} title=${TRIAGE_INFO[c].label + ': ' + tri[c].length}></i>` : '')}</div>
       <div class="legend">${TRIAGE.map(c => html`<span><i class=${'dot ' + c}></i>${TRIAGE_INFO[c].label} ${tri[c].length} (${pct(tri[c].length, R.length)})</span>`)}</div>
@@ -862,12 +922,6 @@ function Stats() {
 
     <section class="card"><h3>Referrals per week</h3><${Cols} rows=${weeks} every=${Math.ceil(weeks.length / 6)} /></section>
     ${months.length > 1 && html`<section class="card"><h3>Referrals per month</h3><${Cols} rows=${months} every=${Math.ceil(months.length / 8)} /></section>`}
-
-    <section class="card"><h3>On-call doctors</h3><small class="muted">Grouped by who was on call when the referral arrived.</small>
-      <table><thead><tr><th>On call</th><th>Received</th><th>Responded</th><th>Median response</th><th>RED ≤ 15 min</th></tr></thead><tbody>
-        ${oncall.map(o => html`<tr><td>${o.name.split(' (')[0]}</td><td>${o.n}</td><td>${pct(o.resp, o.n)}</td><td>${dur(o.med)}</td><td>${o.red ? o.redOk + '/' + o.red : '–'}</td></tr>`)}
-      </tbody></table>
-    </section>
 
     <section class="card"><h3>Outcomes given</h3>
       <div class="tiles">
@@ -972,7 +1026,7 @@ function Me({ d, sync }) {
 
 function Auth({ onToken }) {
   const [mode, setMode] = useState('login'), [msg, setMsg] = useState(''), [busy, setBusy] = useState(false);
-  const [staff, setStaff] = useState(false), [prof, setProf] = useState(''), [resetEmail, setResetEmail] = useState('');
+  const [staff, setStaff] = useState(false), [prof, setProf] = useState(''), [resetEmail, setResetEmail] = useState(''), [signEmail, setSignEmail] = useState('');
   const done = r => r.pending ? setMode('pending') : onToken(r.token);
   const submit = fn => async e => {
     e.preventDefault(); setMsg(''); setBusy(true);
@@ -983,7 +1037,12 @@ function Auth({ onToken }) {
     if (f.password !== f.password2) throw new Error('Passwords do not match');
     if (!normPhone(f.phone)) throw new Error('Enter a valid cell number, e.g. 082 123 4567');
     if (!staff && f.profession === 'Other') f.profession = f.professionOther;
-    done(await api('signup', staff ? { ...f, staffRole: f.staffRole } : f));
+    done(await api('signup', { ...f, email: signEmail }));
+  });
+  const sendCode = submit(async f => {
+    await api('signupCode', { email: f.email });
+    setSignEmail(f.email.trim());
+    setMsg('A 6-digit code has been emailed to ' + f.email.trim() + '. Check your spam folder if it does not arrive.');
   });
   const field = (label, name, attrs = {}) => html`<label class="f"><span>${label}${attrs.required ? ' *' : ''}</span><input name=${name} ...${attrs} /></label>`;
 
@@ -1000,15 +1059,22 @@ function Auth({ onToken }) {
         <div class="row"><button type="button" class="link" onClick=${() => setMode('signup')}>Create account</button>
           <button type="button" class="link" onClick=${() => setMode('reset')}>Forgot password?</button></div>
       </form>`
+    : mode === 'signup' && !signEmail ? html`<form class="card" onSubmit=${sendCode}>
+        <p><b>Create account</b><br /><small class="muted">First we email you a code to confirm your address.</small></p>
+        ${field('Email', 'email', { type: 'email', required: true, autocomplete: 'email' })}
+        <button class="btn big" disabled=${busy}>Email me a code</button>
+        <button type="button" class="link" onClick=${() => setMode('login')}>I already have an account</button>
+      </form>`
     : mode === 'signup' ? html`<form class="card" onSubmit=${signup}>
+        ${field('6-digit code from your email', 'code', { inputmode: 'numeric', required: true, maxlength: 6, autocomplete: 'one-time-code' })}
+        <small class="muted">Email: ${signEmail} <button type="button" class="link" onClick=${() => { setSignEmail(''); setMsg(''); }}>change</button></small>
         <div class="seg"><button type="button" class=${!staff ? 'on' : ''} onClick=${() => setStaff(false)}>I refer patients</button>
           <button type="button" class=${staff ? 'on' : ''} onClick=${() => setStaff(true)}>GSH Ophthalmology staff</button></div>
         ${field('Name', 'name', { required: true })}
         ${field('Surname', 'surname', { required: true })}
         ${field('Cell number', 'phone', { type: 'tel', required: true, placeholder: '082 123 4567' })}
-        ${field('Email', 'email', { type: 'email', required: true, autocomplete: 'username' })}
         ${staff ? html`<label class="f"><span>Role *</span><select name="staffRole" required><option value="">Choose…</option>
-            ${Object.keys(ROLES).map(k => html`<option value=${k}>${ROLES[k]}</option>`)}</select><small>A consultant approves staff accounts.</small></label>`
+            ${Object.keys(ROLES).map(k => html`<option value=${k}>${ROLES[k]}</option>`)}</select><small>A consultant approves staff accounts. If GSH pre-registered your cell number and surname, you're in straight away.</small></label>`
           : html`${field('Institution / place of work', 'institution', { required: true })}
             <label class="f"><span>Profession *</span><select name="profession" required onChange=${e => setProf(e.target.value)}>
               <option value="">Choose…</option>${PROFESSIONS.map(p => html`<option value=${p} selected=${p === prof}>${p}</option>`)}</select></label>

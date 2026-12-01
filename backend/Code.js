@@ -6,7 +6,7 @@ var TABS = {
   Referrals: ['id', 'created', 'updated', 'triage', 'status', 'referrerId', 'referrer', 'referrerInstitution', 'referrerPhone',
     'patientName', 'patientSurname', 'idNumber', 'noIdReason', 'foreigner', 'docNumber', 'folderNumber', 'address', 'suburb', 'facility', 'occupation', 'patientPhone',
     'reason', 'vaRight', 'vaRightNote', 'vaLeft', 'vaLeftNote', 'clinicalSummary', 'questions', 'assigneeId', 'assignee', 'acceptedAt', 'apptDate', 'clinic', 'advice', 'firstResponseAt', 'escalatedAt',
-    'oncall', 'participants', 'lastMsgAt', 'lastMsg', 'files', 'img1', 'img2', 'img3', 'img4'],
+    'oncall', 'participants', 'firstResponder', 'demo', 'lastMsgAt', 'lastMsg', 'files', 'img1', 'img2', 'img3', 'img4'],
   Messages: ['id', 'referralId', 'ts', 'senderId', 'sender', 'kind', 'text', 'files'],   // kind: msg | intervention | system | staff (staff = hidden from referrer)
   Reads: ['referralId', 'userId', 'readAt', 'archivedAt'],
   Sessions: ['tokenHash', 'userId', 'expires'],
@@ -47,6 +47,23 @@ function doPost(e) {
 var PUBLIC = {
   status: function () { var s = status_(); return { status: { online: s.online, inHours: s.inHours, message: s.message } }; },   // no names/phones before login
 
+  // step 1 of sign-up: email a 6-digit code to prove the address works
+  signupCode: function (r) {
+    var email = normEmail_(r.email), c = cache_(), k = 'sotpsent:' + email, n = +(c.get(k) || 0);
+    if (!email) throw new Error('Enter a valid email address');
+    if (n >= 3) throw new Error('Too many codes sent. Wait 15 minutes.');
+    c.put(k, String(n + 1), 900);
+    if (find_('Users', 'email', email)) {
+      MailApp.sendEmail(email, 'EyeLink GSH account', 'You already have an EyeLink GSH account with this email. Log in, or use "Forgot password?".');
+      return { ok: true };
+    }
+    var code = String(parseInt(Utilities.getUuid().replace(/-/g, '').slice(0, 12), 16) % 1000000).padStart(6, '0');
+    c.put('sotp:' + email, sha_(code), 1800);
+    c.remove('sotptry:' + email);
+    MailApp.sendEmail(email, 'EyeLink GSH sign-up code', 'Your EyeLink GSH sign-up code is ' + code + '\n\nIt expires in 30 minutes. If you did not ask for this, ignore this email.');
+    return { ok: true };
+  },
+
   signup: function (r) {
     var email = normEmail_(r.email), phone = normPhone(r.phone), staff = !!r.staffRole;
     var owner = !!email && email === normEmail_(prop_('OWNER_EMAIL'));
@@ -56,6 +73,9 @@ var PUBLIC = {
     if (!phone) throw new Error('Enter a valid cell number');
     if (String(r.password).length < 8) throw new Error('Password must be at least 8 characters');
     if (staff && !ROLES[r.staffRole]) throw new Error('Pick your role');
+    var c = cache_(), want = c.get('sotp:' + email), tk = 'sotptry:' + email, tries = +(c.get(tk) || 0);
+    if (!want || tries >= 5) throw new Error('Email code expired. Ask for a new one.');
+    if (sha_(String(r.code || '').trim()) !== want) { c.put(tk, String(tries + 1), 1800); throw new Error('Wrong email code'); }
     var salt = Utilities.getUuid();
     var u = {
       id: 'U' + Utilities.getUuid().slice(0, 8), created: new Date(), email: email, salt: salt, hash: pwHash_(r.password, salt),
@@ -71,6 +91,7 @@ var PUBLIC = {
     return locked_(function () {
       if (find_('Users', 'email', email)) throw new Error('An account with this email already exists. Log in or reset your password.');
       append_('Users', u);
+      cache_().remove('sotp:' + email);
       if (inv) {
         set_('Invites', inv._row, { usedBy: u.id });
         log_('auto-approved', u, null, 'Pre-approved list (' + inv.surname + ')');
@@ -175,11 +196,11 @@ var AUTHED = {
     var users = read_('Users'), byId = {};
     users.forEach(function (x) { byId[x.id] = x; });
     return {
-      refs: read_('Referrals', DATA_COLS).map(function (x) {
+      refs: read_('Referrals', DATA_COLS).filter(function (x) { return x.demo !== 'yes'; }).map(function (x) {
         return {
           created: x.created, triage: x.triage, status: x.status, institution: x.referrerInstitution, profession: (byId[x.referrerId] || {}).profession || '',
           facility: x.facility, suburb: x.suburb, reason: x.reason, oncall: x.oncall, assignee: x.assignee, firstResponseAt: x.firstResponseAt,
-          acceptedAt: x.acceptedAt, clinic: x.clinic, vaTest: /EyeLink/.test(x.vaRightNote + ' ' + x.vaLeftNote)
+          acceptedAt: x.acceptedAt, clinic: x.clinic, firstResponder: x.firstResponder, escalatedAt: x.escalatedAt, vaTest: /EyeLink/.test(x.vaRightNote + ' ' + x.vaLeftNote)
         };
       }),
       log: read_('Log').filter(function (l) { return l.action !== 'viewed referral'; })
@@ -248,7 +269,7 @@ var AUTHED = {
     return locked_(function () {
       var d = find_('Drafts', 'userId', u.id);
       if (d) { set_('Drafts', d._row, { json: json, updated: new Date() }); return { startedAt: d.startedAt }; }
-      if (!status_().online) throw new Error(status_().message);
+      if (!status_().online && !status_().demo) throw new Error(status_().message);
       append_('Drafts', { userId: u.id, startedAt: new Date(), updated: new Date(), json: json });
       return { startedAt: Date.now() };
     });
@@ -258,7 +279,8 @@ var AUTHED = {
 
   // ----- referrals -----
   submitReferral: function (r, u) {
-    if (u.role !== 'referrer') throw new Error('GSH Ophthalmology staff cannot send referrals in EyeLink');
+    var st = status_();
+    if (u.role !== 'referrer' && !st.demo) throw new Error('GSH Ophthalmology staff cannot send referrals in EyeLink');
     var d = r.data || {};
     if (!d.referrerConfirmed) throw new Error('Confirm that your details are correct');
     need_(d, ['triage', 'patientName', 'patientSurname', 'folderNumber', 'patientPhone', 'address', 'suburb', 'occupation', 'reason', 'clinicalSummary', 'questions']);
@@ -273,8 +295,7 @@ var AUTHED = {
     });
     var isImg = function (f) { return /^image\//.test(f.mime); };
     if (!(d.eyeR || []).some(isImg) || !(d.eyeL || []).some(isImg)) throw new Error('Add a close-up photo of each eye');
-    var st = status_();
-    if (!st.online) {
+    if (!st.online && !st.demo) {
       var dr = find_('Drafts', 'userId', u.id);
       if (!dr || Date.now() - dr.startedAt > 864e5) throw new Error(st.message);
     }
@@ -285,7 +306,7 @@ var AUTHED = {
     var row = {
       id: id, created: now, updated: now, triage: d.triage, status: 'sent',
       referrerId: u.id, referrer: displayName(u), referrerInstitution: u.institution, referrerPhone: u.phone,
-      oncall: st.oncall ? st.oncall.name : 'Nobody (offline)', participants: u.id,
+      oncall: st.oncall ? st.oncall.name : 'Nobody (offline)', participants: u.id, demo: st.demo ? 'yes' : '',
       patientName: clean_(d.patientName), patientSurname: clean_(d.patientSurname), idNumber: String(d.idNumber || '').replace(/\s/g, ''),
       noIdReason: clean_(d.idNumber ? '' : d.noIdReason), foreigner: d.idNumber ? '' : d.foreigner, docNumber: clean_(d.docNumber),
       folderNumber: clean_(d.folderNumber), address: clean_(d.address), suburb: clean_(d.suburb), facility: clean_(d.facility),   // referral path from CapeRefer, worked out in the form
@@ -309,7 +330,8 @@ var AUTHED = {
     var auto = setting_('auto_reply');
     if (auto) addMsg_(row, null, 'system', auto);
     markRead_(id, u.id);
-    if (st.oncall) push_([st.oncall.id], TRIAGE_INFO[d.triage].label + ' referral', row.reason, id, d.triage === 'red');
+    var to = st.demo ? staffIds_() : st.oncall ? [st.oncall.id] : [];   // demo: every staff account gets it
+    push_(to.filter(function (x) { return x !== u.id; }), (st.demo ? 'DEMO ' : '') + TRIAGE_INFO[d.triage].label + ' referral', row.reason, id, d.triage === 'red');
     bump_();
     return { id: id };
   },
@@ -372,6 +394,15 @@ var AUTHED = {
     if (!to || to.status !== 'active' || RECEIVERS.indexOf(to.role) < 0) throw new Error('Pick an MO, registrar or consultant');
     setOncall_(to, u, 'handover');
     push_([to.id], 'You are now on call', displayName(u) + ' handed GSH Ophthalmology referrals over to you', '');
+    return { status: status_() };
+  },
+
+  setDemo: function (r, u) {   // temporary: lets any account send referrals to all staff, at any hour
+    consultantOnly_(u);
+    var p = PropertiesService.getScriptProperties();
+    if (r.on) p.setProperty('demo', 'on'); else p.deleteProperty('demo');
+    log_(r.on ? 'demo mode on' : 'demo mode off', u, null, '');
+    statusChanged_();
     return { status: status_() };
   },
 
@@ -472,8 +503,9 @@ function thread_(id, u, opening) {
   // ticks only count reads by participants/on-call, so non-participant (anonymous) reads are recorded harmlessly
   markRead_(id, u.id, ref.lastMsgAt || ref.created);
 
+  var demo = st.demo && ref.demo === 'yes';   // demo referrals: any doctor can reply and give an outcome
   var canMsg = u.role === 'referrer' ? ref.referrerId === u.id
-    : u.role === 'consultant' || (RECEIVERS.indexOf(u.role) >= 0 && (isPart || (isOncall && ref.status === 'sent')));
+    : u.role === 'consultant' || (RECEIVERS.indexOf(u.role) >= 0 && (isPart || demo || (isOncall && ref.status === 'sent')));
   var detail = strip_(ref);
   detail.files = JSON.parse(ref.files || '[]');
   if (ref.assigneeId) { var a = user_(ref.assigneeId); detail.assigneePhone = a && a.phone; }
@@ -482,7 +514,7 @@ function thread_(id, u, opening) {
     can: {
       message: canMsg,
       intervene: u.role === 'consultant' && !isPart,
-      outcome: RECEIVERS.indexOf(u.role) >= 0 && (isPart || isOncall || u.role === 'consultant')
+      outcome: RECEIVERS.indexOf(u.role) >= 0 && (isPart || isOncall || demo || u.role === 'consultant')
     }
   };
 }
@@ -512,7 +544,7 @@ function addMsg_(ref, u, kind, text, files) {
   });
   if (kind === 'staff') return;
   var patch = { updated: now, lastMsgAt: now, lastMsg: (text || 'Attachment').slice(0, 80) };
-  if (u && u.role !== 'referrer' && !ref.firstResponseAt) patch.firstResponseAt = now;
+  if (u && u.role !== 'referrer' && !ref.firstResponseAt) { patch.firstResponseAt = now; patch.firstResponder = displayName(u); }
   var ps = String(ref.participants || '').split(',').filter(String);
   if (u && ps.indexOf(u.id) < 0) { ps.push(u.id); patch.participants = ps.join(','); ref.participants = patch.participants; }
   set_('Referrals', ref._row, patch);
@@ -552,7 +584,7 @@ function summary_(x, rd, uid) {
     id: x.id, created: x.created, triage: x.triage, status: x.status, patient: x.patientName + ' ' + x.patientSurname,
     idNumber: String(x.idNumber), folderNumber: String(x.folderNumber), reason: x.reason, referrer: x.referrer, referrerInstitution: x.referrerInstitution,
     assignee: x.assignee, assigneeId: x.assigneeId, oncall: x.oncall, firstResponseAt: x.firstResponseAt, lastMsgAt: x.lastMsgAt, lastMsg: x.lastMsg,
-    mine: mine_(x, uid), unread: !!x.lastMsgAt && x.lastMsgAt > (rd.readAt || 0),
+    demo: x.demo === 'yes', mine: mine_(x, uid), unread: !!x.lastMsgAt && x.lastMsgAt > (rd.readAt || 0),
     archived: !!rd.archivedAt && rd.archivedAt >= (x.lastMsgAt || x.created)
   };
 }
@@ -605,7 +637,7 @@ function status_() {
   var forced = p.forcedReason ? { reason: p.forcedReason, by: p.forcedBy, at: +p.forcedAt } : null;
   var online = !!(hours && oc && !forced);
   var s = {
-    online: online, inHours: hours, forced: forced,
+    online: online, inHours: hours, forced: forced, demo: p.demo === 'on',
     oncall: oc ? { id: oc.id, name: displayName(oc), phone: oc.phone } : null,
     message: online ? '' : (forced ? 'Referrals are paused: ' + forced.reason + '. ' : '') + setting_('offline_message')
   };
@@ -788,6 +820,10 @@ function user_(id) {
 
 function pub_(u) {
   return { id: u.id, name: displayName(u), first: u.name, surname: u.surname, role: u.role, email: u.email, phone: u.phone, institution: u.institution, profession: u.profession, hpcsa: u.hpcsa, degree: u.degree };
+}
+
+function staffIds_() {
+  return read_('Users').filter(function (x) { return x.status === 'active' && x.role !== 'referrer'; }).map(function (x) { return x.id; });
 }
 
 function consultants_() {

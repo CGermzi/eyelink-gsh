@@ -25,7 +25,11 @@
       b64enc: x => btoa(typeof x === 'string' ? x : String.fromCharCode(...x.map(b => b & 255))),
       b64dec: s => bytes(atob(s))
     }));
-    const call = (action, data) => { const r = JSON.parse(doPost({ postData: { contents: JSON.stringify({ action, ...data }) } }).body); if (r.error) throw new Error(action + ': ' + r.error); return r; };
+    const post = (action, data) => JSON.parse(doPost({ postData: { contents: JSON.stringify({ action, ...data }) } }).body);
+    const call = (action, data) => {
+      if (action === 'signup' && !data.code) { post('signupCode', { email: data.email }); data = { ...data, code: outbox.filter(x => x.to === data.email).at(-1).body.match(/\d{6}/)[0] }; }
+      const r = post(action, data); if (r.error) throw new Error(action + ': ' + r.error); return r;
+    };
     const realFetch = window.fetch;
     window.fetch = async (url, o) => url === CONFIG.API_URL ? { json: async () => JSON.parse(doPost({ postData: { contents: o.body } }).body) } : realFetch(url, o);
 
@@ -62,11 +66,12 @@
         patientName: 'Demo', patientSurname: 'Patient ' + i, folderNumber: 'NEW', suburb: SUBS[i % 5],
         facility: i % 5 === 2 ? 'Khayelitsha Hospital › Tygerberg Hospital' : 'Groote Schuur Hospital',
         reason: TRIAGE_INFO[t].examples[i % TRIAGE_INFO[t].examples.length], oncall: DOCS[i % 3], assignee: responded ? DOCS[i % 2] : '',
+        firstResponder: responded ? (i % 3 === 2 || i % 7 === 0 ? DOCS[(i + 1) % 2] : DOCS[i % 3]) : '', escalatedAt: t === 'red' && i % 4 === 0 ? resp || created : '',
         firstResponseAt: resp, acceptedAt: status === 'accepted' ? resp : '', clinic: status === 'accepted' ? ['Eye casualty', 'Retina clinic', 'Glaucoma clinic', 'Cataract clinic'][i % 4] : '',
         vaRightNote: i % 4 ? '' : 'EyeLink screen test (tumbling E, 2 m)' });
     }
     const as = new URLSearchParams(location.search).get('as') || 'reg';
-    localStorage.setItem('token', T[as]);
+    if (T[as]) localStorage.setItem('token', T[as]); else localStorage.removeItem('token');   // ?as=none: logged out
   </script>
   <script type="module" src="../app.js"></script>
 </body>

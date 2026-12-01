@@ -738,7 +738,7 @@ function push_(userIds, title, body, refId, urgent) {
         headers: { Authorization: 'Bearer ' + access }, muteHttpExceptions: true,
         payload: JSON.stringify({ message: { token: t, data: { refId: refId || '', urgent: urgent ? '1' : '' }, webpush: {
           headers: { Urgency: 'high' },
-          notification: { title: title, body: body || '', tag: refId || 'eyelink', renotify: true, requireInteraction: !!urgent, vibrate: urgent ? [600, 200, 600, 200, 600] : [300, 100, 300], icon: base + 'icon.svg' },
+          notification: { title: title, body: body || '', tag: refId || 'eyelink', renotify: true, requireInteraction: !!urgent, vibrate: urgent ? [600, 200, 600, 200, 600] : [300, 100, 300], icon: base + 'icon-192.png' },
           fcm_options: link ? { link: link } : undefined
         } } })
       };

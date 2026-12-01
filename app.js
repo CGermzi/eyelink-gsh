@@ -174,7 +174,7 @@ function Header({ d, hash }) {
   const tab = (h, label, badge) => html`<a class=${'tab' + ((hash || '#') === (h || '#') ? ' on' : '')} href=${h || '#'}>${label}${badge ? html`<b class="badge">${badge}</b>` : ''}</a>`;
   return html`<header>
     <div class="bar">
-      <a href="#" class="brand"><img src="icon.svg" alt="" /> EyeLink <span>GSH</span></a>
+      <a href="#" class="brand"><img src="icon-192.png" alt="" /> EyeLink <span>GSH</span></a>
       <a href=${staff ? '#/oncall' : '#'} class=${'pill ' + (st.online ? 'ok' : 'off')}>
         ${st.online ? 'Receiving' : 'Offline'}${st.online && staff ? ' · ' + st.oncall.name.split(' (')[0] : ''}
       </a>
@@ -1047,7 +1047,7 @@ function Auth({ onToken }) {
   const field = (label, name, attrs = {}) => html`<label class="f"><span>${label}${attrs.required ? ' *' : ''}</span><input name=${name} ...${attrs} /></label>`;
 
   return html`<div class="auth">
-    <img src="icon.svg" class="logo" alt="" />
+    <img src="logo.png" class="logo" alt="UCT Ophthalmology" />
     <h1>EyeLink <span>GSH</span></h1>
     <p class="muted">Referrals to Groote Schuur Hospital Ophthalmology</p>
     ${mode === 'pending' ? html`<div class="card"><b>Account awaiting approval</b><p>A GSH Ophthalmology consultant needs to approve your staff account. You'll get an email when it's approved.</p>

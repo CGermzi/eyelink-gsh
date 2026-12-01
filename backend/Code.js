@@ -4,7 +4,7 @@
 var TABS = {
   Users: ['id', 'created', 'email', 'salt', 'hash', 'name', 'surname', 'role', 'status', 'phone', 'institution', 'profession', 'hpcsa', 'degree', 'pushTokens', 'approvedBy'],
   Referrals: ['id', 'created', 'updated', 'triage', 'status', 'referrerId', 'referrer', 'referrerInstitution', 'referrerPhone',
-    'patientName', 'patientSurname', 'idNumber', 'noIdReason', 'foreigner', 'docNumber', 'folderNumber', 'address', 'suburb', 'facility', 'occupation', 'patientPhone',
+    'patientName', 'patientSurname', 'idNumber', 'dob', 'sex', 'age', 'noIdReason', 'foreigner', 'docNumber', 'folderNumber', 'address', 'suburb', 'facility', 'occupation', 'patientPhone',
     'reason', 'vaRight', 'vaRightNote', 'vaLeft', 'vaLeftNote', 'clinicalSummary', 'questions', 'assigneeId', 'assignee', 'acceptedAt', 'apptDate', 'clinic', 'advice', 'firstResponseAt', 'escalatedAt',
     'oncall', 'participants', 'firstResponder', 'demo', 'lastMsgAt', 'lastMsg', 'files', 'img1', 'img2', 'img3', 'img4'],
   Messages: ['id', 'referralId', 'ts', 'senderId', 'sender', 'kind', 'text', 'files'],   // kind: msg | intervention | system | staff (staff = hidden from referrer)
@@ -198,7 +198,7 @@ var AUTHED = {
     return {
       refs: read_('Referrals', DATA_COLS).filter(function (x) { return x.demo !== 'yes'; }).map(function (x) {
         return {
-          created: x.created, triage: x.triage, status: x.status, institution: x.referrerInstitution, profession: (byId[x.referrerId] || {}).profession || '',
+          created: x.created, triage: x.triage, status: x.status, sex: x.sex, dob: x.dob, institution: x.referrerInstitution, profession: (byId[x.referrerId] || {}).profession || '',
           facility: x.facility, suburb: x.suburb, reason: x.reason, oncall: x.oncall, assignee: x.assignee, firstResponseAt: x.firstResponseAt,
           acceptedAt: x.acceptedAt, clinic: x.clinic, firstResponder: x.firstResponder, escalatedAt: x.escalatedAt, vaTest: /EyeLink/.test(x.vaRightNote + ' ' + x.vaLeftNote)
         };
@@ -286,9 +286,17 @@ var AUTHED = {
     need_(d, ['triage', 'patientName', 'patientSurname', 'folderNumber', 'patientPhone', 'address', 'suburb', 'occupation', 'reason', 'clinicalSummary', 'questions']);
     if (TRIAGE.indexOf(d.triage) < 0) throw new Error('Choose a triage colour');
     if (!normPhone(d.patientPhone)) throw new Error('Enter a valid patient cell number');
-    if (d.idNumber) { if (!validSAID(d.idNumber)) throw new Error('That SA ID number is not valid. Check the digits.'); }
-    else if (!d.noIdReason || ['Yes', 'No'].indexOf(d.foreigner) < 0) throw new Error('No ID number: give the reason and say whether the patient is a foreign national');
-    else if (d.foreigner === 'Yes' && !String(d.docNumber || '').trim()) throw new Error('Enter the passport / permit / asylum document number');
+    // the ID number must be internally valid AND agree with the sex chosen; without an ID, date of birth is required
+    var pid = d.idNumber ? parseSAID(d.idNumber) : null;
+    if (pid && pid.error) throw new Error('SA ID number: ' + pid.error);
+    if (['Male', 'Female'].indexOf(d.sex) < 0) throw new Error("Choose the patient's sex");
+    if (pid && pid.sex !== d.sex) throw new Error('The ID number belongs to a ' + pid.sex.toLowerCase() + ' but ' + d.sex.toLowerCase() + ' was chosen. Check the ID number or the sex.');
+    var dob = new Date((pid ? pid.dob : String(d.dob || '')) + 'T00:00:00');
+    if (isNaN(dob) || dob > new Date() || ageOn(dob, new Date()).years > 120) throw new Error('Enter a valid date of birth');
+    if (!pid) {
+      if (!d.noIdReason || ['Yes', 'No'].indexOf(d.foreigner) < 0) throw new Error('No ID number: give the reason and say whether the patient is a foreign national');
+      if (d.foreigner === 'Yes' && !String(d.docNumber || '').trim()) throw new Error('Enter the passport / permit / asylum document number');
+    }
     [['vaRight', 'right'], ['vaLeft', 'left']].forEach(function (e) {
       if (VA_OPTIONS.indexOf(d[e[0]]) < 0) throw new Error('Choose the visual acuity for the ' + e[1] + ' eye');
       if (d[e[0]] === 'Cannot assess' && !String(d[e[0] + 'Note'] || '').trim()) throw new Error('Say why the ' + e[1] + ' eye VA cannot be assessed');
@@ -308,6 +316,7 @@ var AUTHED = {
       referrerId: u.id, referrer: displayName(u), referrerInstitution: u.institution, referrerPhone: u.phone,
       oncall: st.oncall ? st.oncall.name : 'Nobody (offline)', participants: u.id, demo: st.demo ? 'yes' : '',
       patientName: clean_(d.patientName), patientSurname: clean_(d.patientSurname), idNumber: String(d.idNumber || '').replace(/\s/g, ''),
+      dob: dob, sex: d.sex, age: ageOn(dob, now).text,
       noIdReason: clean_(d.idNumber ? '' : d.noIdReason), foreigner: d.idNumber ? '' : d.foreigner, docNumber: clean_(d.docNumber),
       folderNumber: clean_(d.folderNumber), address: clean_(d.address), suburb: clean_(d.suburb), facility: clean_(d.facility),   // referral path from CapeRefer, worked out in the form
       occupation: clean_(d.occupation), patientPhone: normPhone(d.patientPhone),
@@ -584,7 +593,7 @@ function summary_(x, rd, uid) {
     id: x.id, created: x.created, triage: x.triage, status: x.status, patient: x.patientName + ' ' + x.patientSurname,
     idNumber: String(x.idNumber), folderNumber: String(x.folderNumber), reason: x.reason, referrer: x.referrer, referrerInstitution: x.referrerInstitution,
     assignee: x.assignee, assigneeId: x.assigneeId, oncall: x.oncall, firstResponseAt: x.firstResponseAt, lastMsgAt: x.lastMsgAt, lastMsg: x.lastMsg,
-    demo: x.demo === 'yes', mine: mine_(x, uid), unread: !!x.lastMsgAt && x.lastMsgAt > (rd.readAt || 0),
+    sex: x.sex, age: x.age, demo: x.demo === 'yes', mine: mine_(x, uid), unread: !!x.lastMsgAt && x.lastMsgAt > (rd.readAt || 0),
     archived: !!rd.archivedAt && rd.archivedAt >= (x.lastMsgAt || x.created)
   };
 }

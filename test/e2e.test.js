@@ -91,7 +91,7 @@ ok('saveDraft', { token: opt, data: { patientName: 'Pat' } });
 const file = ok('uploadFile', { token: opt, name: 'fundus.jpg', mime: 'image/jpeg', data: Buffer.from('img').toString('base64') }).file;
 fails('uploadFile', { token: opt, name: 'x.exe', mime: 'application/x-msdownload', data: 'AA==' }, /Only photos/);
 const file2 = ok('uploadFile', { token: opt, name: 'left.jpg', mime: 'image/jpeg', data: Buffer.from('img2').toString('base64') }).file;
-const base = { referrerConfirmed: true, triage: 'red', patientName: '=HYPERLINK("x")', patientSurname: 'Patient', idNumber: ID, folderNumber: 'NEW', patientPhone: '082 555 0000',
+const base = { referrerConfirmed: true, triage: 'red', patientName: '=HYPERLINK("x")', patientSurname: 'Patient', idNumber: ID, sex: 'Female', folderNumber: 'NEW', patientPhone: '082 555 0000',
   address: '1 Main Rd', suburb: 'Observatory', facility: 'Groote Schuur Hospital', occupation: 'Welder', reason: 'Suspected open globe injury',
   vaRight: '6/9', vaLeft: 'Cannot assess', vaLeftNote: 'Eye padded', clinicalSummary: 'Hit by stone', questions: 'Please assess for open globe', eyeR: [file], eyeL: [file2], files: [] };
 fails('submitReferral', { token: opt, data: { ...base, vaLeftNote: '' } }, /cannot be assessed/);
@@ -99,8 +99,12 @@ fails('submitReferral', { token: opt, data: { ...base, vaRight: '6/10' } }, /vis
 fails('submitReferral', { token: opt, data: { ...base, eyeL: [] } }, /photo of each eye/);
 fails('submitReferral', { token: opt, data: { ...base, questions: '' } }, /Missing: questions/);
 fails('submitReferral', { token: opt, data: { ...base, patientPhone: '12' } }, /patient cell/);
-fails('submitReferral', { token: opt, data: { ...base, idNumber: '', noIdReason: 'Lost', foreigner: 'Yes' } }, /document number/);
-fails('submitReferral', { token: opt, data: { ...base, idNumber: '1234567890123' } }, /not valid/);
+fails('submitReferral', { token: opt, data: { ...base, idNumber: '', noIdReason: 'Lost', foreigner: 'Yes', dob: '1990-05-05' } }, /document number/);
+fails('submitReferral', { token: opt, data: { ...base, idNumber: '1234567890123' } }, /SA ID number: The first 6 digits/);
+fails('submitReferral', { token: opt, data: { ...base, sex: 'Male' } }, /belongs to a female but male/);
+fails('submitReferral', { token: opt, data: { ...base, sex: '' } }, /patient's sex/);
+fails('submitReferral', { token: opt, data: { ...base, idNumber: '', noIdReason: 'Lost', foreigner: 'No', dob: '' } }, /date of birth/);
+fails('submitReferral', { token: opt, data: { ...base, idNumber: '', noIdReason: 'Lost', foreigner: 'No', dob: '2099-01-01' } }, /date of birth/);
 fails('submitReferral', { token: opt, data: { ...base, referrerConfirmed: false } }, /Confirm that your details/);
 fails('submitReferral', { token: reg, data: base }, /staff cannot send/);
 fails('updateProfile', { token: opt, name: 'Olive', surname: 'Optom', phone: 'x', institution: 'a', profession: 'b' }, /valid cell/);
@@ -108,6 +112,9 @@ assert.strictEqual(ok('updateProfile', { token: opt, name: 'Olive', surname: 'Op
 const refId = ok('submitReferral', { token: opt, data: base }).id;
 let ref = rows('Referrals')[0];
 assert.strictEqual(ref.idNumber, ID, 'ID number keeps leading zeros');
+assert.strictEqual(ref.sex, 'Female');
+assert.strictEqual(new Date(ref.dob).getFullYear(), 2000, 'date of birth from the ID');
+assert.strictEqual(ref.age, '26 years, 2 months', 'exact age at referral');
 assert.strictEqual(ref.patientName, '=HYPERLINK("x")', 'formula stored as plain text');
 assert.strictEqual(ref.facility, 'Groote Schuur Hospital', 'referral path saved');
 assert.strictEqual(ref.vaRight, '6/9', 'VA stored as text, not turned into a date');

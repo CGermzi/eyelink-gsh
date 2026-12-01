@@ -197,7 +197,7 @@ function Item({ r }) {
     <i class=${'dot ' + r.triage}></i>
     <div class="grow">
       <div class="row"><b>${r.patient}${r.demo ? html` <span class="demo-tag">DEMO</span>` : ''}</b><small class="muted">${fmt(r.lastMsgAt || r.created)}</small></div>
-      <div class="muted ell">${r.reason}</div>
+      <div class="muted ell">${r.sex ? r.sex[0] + ' ' + (r.age || '').replace(/ years.*/, 'y').replace(/ months/, 'mo') + ' · ' : ''}${r.reason}</div>
       <div class="row"><small>${isEsc(r) ? html`<b class="red-t">Unanswered ${Math.floor((Date.now() - r.created) / 60000)} min</b>` : STATUS_LABEL[r.status]}${r.assignee ? ' · ' + r.assignee.split(' (')[0] : ''}</small>
         ${r.unread && html`<b class="badge">new</b>`}</div>
       <small class="muted ell">${r.lastMsg || r.referrer}</small>
@@ -331,6 +331,7 @@ function Thread({ d, t, setT, sync }) {
       <summary>Patient & referral details</summary>
       <dl>
         <dt>ID number</dt><dd>${r.idNumber || html`None: ${r.noIdReason} (foreign national: ${r.foreigner}) ${r.docNumber}`}</dd>
+        <dt>Patient</dt><dd>${r.sex}, ${r.age} at referral${r.dob ? html`<br /><small class="muted">Born ${new Date(r.dob).toLocaleDateString('en-ZA', { day: 'numeric', month: 'short', year: 'numeric' })}</small>` : ''}</dd>
         <dt>Folder no.</dt><dd>${r.folderNumber}</dd>
         <dt>Address</dt><dd>${r.address}, ${r.suburb}${r.facility ? ' · drains to ' + r.facility : ''}</dd>
         <dt>Occupation</dt><dd>${r.occupation}</dd>
@@ -415,7 +416,9 @@ function NewReferral({ d, sync }) {
   const me = d.me, step = data.step || 0;
   const set = k => e => setData({ ...data, [k]: e.target.value });
   const val = k => data[k] || '';
-  const idBad = data.idNumber && !validSAID(data.idNumber);
+  const idInfo = !data.noId && val('idNumber').trim() ? parseSAID(data.idNumber) : null;   // what the ID number says
+  const sexClash = idInfo && !idInfo.error && data.sex && idInfo.sex !== data.sex;
+  const dobAge = data.noId && val('dob') && !isNaN(new Date(val('dob') + 'T00:00:00')) ? ageOn(new Date(val('dob') + 'T00:00:00'), new Date()) : null;
   const routes = D && val('suburb') ? [...new Set(D.drainLookup(val('address') + ', ' + val('suburb')).paths.flatMap(p => p.areas.map(D.drainRoute)))] : [];
   const sugg = D && val('suburb') ? [...new Set(D.drainSuggest(val('suburb')).list.map(a => a.area))].slice(0, 8) : [];
   const attachTo = key => async e => {   // uploads run while the user keeps typing, so merge into the latest data
@@ -428,7 +431,10 @@ function NewReferral({ d, sync }) {
   const goStep = n => { setErr(''); setData({ ...data, step: n }); };
   const checks = [
     () => !data.referrerConfirmed && 'Tick the box to confirm your details are correct',
-    () => (!data.noId && !validSAID(data.idNumber) && 'Enter a valid SA ID number, or tick "No SA ID number"')
+    () => (!data.noId && (!idInfo || idInfo.error) && 'SA ID number: ' + ((idInfo && idInfo.error) || 'enter it, or tick "No SA ID number"'))
+      || (!data.sex && "Choose the patient's sex")
+      || (sexClash && 'The ID number belongs to a ' + idInfo.sex.toLowerCase() + ', but ' + data.sex.toLowerCase() + ' is chosen. Check the ID number or the sex.')
+      || (data.noId && !dobAge && 'Enter the date of birth')
       || (data.noId && (!data.noIdReason || !data.foreigner) && 'Give the reason there is no ID number and whether the patient is a foreign national')
       || (!normPhone(data.patientPhone) && 'Enter a valid patient cell number'),
     () => (!data.triage && 'Tap a colour and pick a diagnosis, or choose Other and type it') || (!val('reason').trim() && 'Type the diagnosis'),
@@ -480,12 +486,19 @@ function NewReferral({ d, sync }) {
       ${F('Surname', 'patientSurname', { required: true, autocomplete: 'off' })}
       <label class="chk"><input type="checkbox" checked=${!!data.noId} onChange=${e => setData({ ...data, noId: e.target.checked })} /> No SA ID number</label>
       ${!data.noId ? html`<label class="f"><span>SA ID number *</span>
-          <input inputmode="numeric" maxlength="13" value=${val('idNumber')} onInput=${set('idNumber')} class=${idBad ? 'bad' : ''} required />
-          ${idBad && html`<small class="red-t">Not a valid SA ID number: check the digits</small>`}</label>`
-        : html`${F('Reason there is no ID number', 'noIdReason', { required: true })}
+          <input inputmode="numeric" maxlength="13" value=${val('idNumber')} onInput=${set('idNumber')} class=${idInfo && idInfo.error && val('idNumber').length >= 13 ? 'bad' : ''} required />
+          ${idInfo && (idInfo.error
+            ? html`<small class=${val('idNumber').replace(/\s/g, '').length < 13 ? 'muted' : 'red-t'}>${idInfo.error}</small>`
+            : html`<small class="idok">✓ Born <b>${idInfo.dobText}</b> · <b>${idInfo.ageText}</b> · <b>${idInfo.sex}</b> · ${idInfo.citizenship}<br />Check this matches the patient.</small>`)}</label>`
+        : html`<label class="f"><span>Date of birth *</span><input type="date" required max=${new Date().toISOString().slice(0, 10)} value=${val('dob')} onInput=${set('dob')} />
+            ${dobAge && html`<small>Age: <b>${dobAge.text}</b></small>`}</label>
+          ${F('Reason there is no ID number', 'noIdReason', { required: true })}
           <label class="f"><span>Foreign national? *</span><select onChange=${set('foreigner')} required>
             <option value="">Choose…</option>${['Yes', 'No'].map(o => html`<option value=${o} selected=${val('foreigner') === o}>${o}</option>`)}</select></label>
           ${data.foreigner === 'Yes' && F('Passport / permit / asylum document number', 'docNumber', { required: true }, 'Patient must bring this paperwork to GSH')}`}
+      <label class="f"><span>Sex *</span><select required onChange=${set('sex')}>
+        <option value="">Choose…</option>${['Female', 'Male'].map(o => html`<option value=${o} selected=${val('sex') === o}>${o}</option>`)}</select>
+        ${sexClash && html`<small class="red-t">The ID number belongs to a ${idInfo.sex.toLowerCase()}. Check the ID number or the sex.</small>`}</label>
       ${F('Hospital folder number', 'folderNumber', { required: true }, 'Type NEW if the patient has never been to GSH')}
       ${F('Patient cell number', 'patientPhone', { type: 'tel', required: true, placeholder: '082 123 4567' })}
       ${F('Home address', 'address', { required: true })}
@@ -524,7 +537,7 @@ function NewReferral({ d, sync }) {
 
     // 4. clinical: VA both eyes, a photo of each eye, summary, questions
     () => html`<div class=${'card triage on ' + data.triage}>
-        <b>${TRIAGE_INFO[data.triage].label}</b>: ${data.reason}<br /><small>${val('patientName')} ${val('patientSurname')} · ${data.noId ? 'no ID' : val('idNumber')} · ${val('suburb')}</small>
+        <b>${TRIAGE_INFO[data.triage].label}</b>: ${data.reason}<br /><small>${val('patientName')} ${val('patientSurname')} · ${val('sex')}, ${idInfo && !idInfo.error ? idInfo.ageText : dobAge ? dobAge.text : ''} · ${data.noId ? 'no ID' : val('idNumber')} · ${val('suburb')}</small>
       </div>
       <fieldset><legend>Visual acuity *</legend>
         <small class="muted">Distance VA with the patient's own glasses (or pinhole). No chart? Use the EyeLink screen test.</small>
@@ -935,6 +948,10 @@ function Stats() {
       <h4>Clinics booked</h4><${Bars} rows=${topN(tally(R.filter(r => r.clinic), 'clinic'), 10)} />
     </section>
 
+    <section class="card"><h3>Patients</h3>
+      <h4>Sex</h4><${Bars} rows=${tally(R.filter(r => r.sex), 'sex')} total=${R.length} />
+      <h4>Age at referral</h4><${Bars} rows=${[['Under 2', 0, 2], ['2-17', 2, 18], ['18-39', 18, 40], ['40-59', 40, 60], ['60-79', 60, 80], ['80+', 80, 200]].map(([k, a, b]) =>
+        [k, R.filter(r => r.dob && (y => y >= a && y < b)(ageOn(new Date(r.dob), new Date(r.created)).years)).length])} total=${R.length} /></section>
     <section class="card"><h3>Referring facility</h3><${Bars} rows=${topN(tally(R, 'institution'), 15)} total=${R.length} /></section>
     <section class="card"><h3>Referrer profession</h3><${Bars} rows=${tally(R, 'profession')} total=${R.length} /></section>
     <section class="card"><h3>Top diagnoses</h3><${Bars} rows=${topN(tally(R, 'reason'), 15)} total=${R.length} /></section>
@@ -1047,7 +1064,7 @@ function Auth({ onToken }) {
   const field = (label, name, attrs = {}) => html`<label class="f"><span>${label}${attrs.required ? ' *' : ''}</span><input name=${name} ...${attrs} /></label>`;
 
   return html`<div class="auth">
-    <img src="logo.png" class="logo" alt="UCT Ophthalmology" />
+    <img src="ophthalmology-logo.png" class="logo" alt="UCT Ophthalmology" />
     <h1>EyeLink <span>GSH</span></h1>
     <p class="muted">Referrals to Groote Schuur Hospital Ophthalmology</p>
     ${mode === 'pending' ? html`<div class="card"><b>Account awaiting approval</b><p>A GSH Ophthalmology consultant needs to approve your staff account. You'll get an email when it's approved.</p>

@@ -52,7 +52,7 @@
       let idNumber = ids[i].slice(0, 12); for (let c = 0; c < 10; c++) if (validSAID(idNumber + c)) { idNumber += c; break; }
       call('saveDraft', { token: T.optom, data: {} });
       call('submitReferral', { token: T.optom, data: { referrerConfirmed: true, triage, reason, patientPhone: '0825550000', vaRight: '6/9', vaLeft: '6/60', clinicalSummary: 'Seen today.', questions: 'Please assess.', eyeR: [file], eyeL: [file], patientName: ['Sam', 'Lee', 'Ayesha', 'Thabo'][i], patientSurname: 'Patient' + (i + 1),
-        idNumber, folderNumber: 'NEW', address: (i + 1) + ' Main Rd', suburb: 'Observatory', occupation: 'Teacher', vaRight: '6/9', vaLeft: '6/60', files: [] } });
+        idNumber, sex: parseSAID(idNumber).sex, folderNumber: 'NEW', address: (i + 1) + ' Main Rd', suburb: 'Observatory', occupation: 'Teacher', vaRight: '6/9', vaLeft: '6/60', files: [] } });
     });
     // ~6 months of history for the statistics dashboard (written straight to the sheet)
     const INST = ['Obs Optometrists', 'Spec Savers Claremont', 'Mitchells Plain CHC', 'Vanguard CHC', 'Gugulethu CHC', 'Rondebosch GP'];

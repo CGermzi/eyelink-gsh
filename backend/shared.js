@@ -53,24 +53,42 @@ function vaStep(s, yes) {
   return n;
 }
 
-// SA ID: YYMMDD SSSS C A Z — valid date, citizenship digit 0-2, Luhn check digit.
-function validSAID(id) {
+// SA ID: YYMMDD SSSS C A Z. Returns { error } or what the number says about the person:
+// date of birth (century = the most recent one that isn't in the future), sex (SSSS 0000-4999 female, 5000-9999 male),
+// citizenship (C: 0 citizen, 1 permanent resident, 2 refugee), exact age today, after the Luhn check digit passes.
+var MONTHS3 = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function parseSAID(id, now) {
   id = String(id || '').replace(/\s/g, '');
-  if (!/^\d{13}$/.test(id) || +id[10] > 2) return false;
-  var yy = +id.slice(0, 2), mm = +id.slice(2, 4), dd = +id.slice(4, 6);
-  var okDate = [1900, 2000].some(function (c) {
-    var d = new Date(c + yy, mm - 1, dd);
-    return d.getMonth() === mm - 1 && d.getDate() === dd;
-  });
-  if (!okDate) return false;
+  now = now || new Date();
+  if (!/^\d+$/.test(id)) return { error: 'Use digits only' };
+  if (id.length !== 13) return { error: 'An SA ID number has 13 digits (this has ' + id.length + ')' };
+  var yy = +id.slice(0, 2), mm = +id.slice(2, 4), dd = +id.slice(4, 6), year = 2000 + yy;
+  var dob = new Date(year, mm - 1, dd);
+  if (dob > now) { year -= 100; dob = new Date(year, mm - 1, dd); }
+  if (mm < 1 || mm > 12 || dob.getMonth() !== mm - 1 || dob.getDate() !== dd) return { error: 'The first 6 digits are not a real date of birth (YYMMDD)' };
+  if (+id[10] > 2) return { error: 'Digit 11 must be 0 (SA citizen), 1 (permanent resident) or 2 (refugee)' };
   var sum = 0;
-  for (var i = 0; i < 13; i++) {
-    var n = +id[12 - i];
-    if (i % 2) { n *= 2; if (n > 9) n -= 9; }
-    sum += n;
-  }
-  return sum % 10 === 0;
+  for (var i = 0; i < 13; i++) { var n = +id[12 - i]; if (i % 2) { n *= 2; if (n > 9) n -= 9; } sum += n; }
+  if (sum % 10) return { error: 'The check digit is wrong: a digit has probably been mistyped' };
+  var a = ageOn(dob, now);
+  if (a.years > 120) return { error: 'That would make the patient ' + a.years + ' years old' };
+  return {
+    dob: year + '-' + ('0' + mm).slice(-2) + '-' + ('0' + dd).slice(-2), dobText: dd + ' ' + MONTHS3[mm - 1] + ' ' + year,
+    sex: +id.slice(6, 10) >= 5000 ? 'Male' : 'Female', citizenship: ['SA citizen', 'Permanent resident', 'Refugee'][+id[10]],
+    years: a.years, ageText: a.text
+  };
 }
+
+// Exact age: "41 years, 2 months"; babies in months / days.
+function ageOn(dob, now) {
+  var months = (now.getFullYear() - dob.getFullYear()) * 12 + now.getMonth() - dob.getMonth() - (now.getDate() < dob.getDate() ? 1 : 0);
+  var y = Math.floor(months / 12), m = months % 12, days = Math.floor((now - dob) / 864e5);
+  var text = months < 1 ? days + ' day' + (days === 1 ? '' : 's') : y < 2 ? months + ' months'
+    : y + ' years' + (m ? ', ' + m + ' month' + (m === 1 ? '' : 's') : '');
+  return { years: y, text: text };
+}
+
+function validSAID(id) { return !parseSAID(id).error; }
 
 // Normalise SA cell numbers to +27XXXXXXXXX; returns '' if invalid.
 function normPhone(p) {

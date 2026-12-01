@@ -17,6 +17,21 @@ assert(luhn('000229500908'), '29 Feb 2000 is a real date');
 assert(!luhn('010229500908'), '29 Feb 2001 is not');
 assert(validSAID(' ' + good + ' '), 'spaces ignored');
 
+// what the ID number says: date of birth, exact age, sex, citizenship, and why it's rejected
+const { parseSAID } = ctx, NOW = new Date(2026, 11, 2);
+let pid = parseSAID(luhn('850315500908'), NOW);
+assert.deepStrictEqual([pid.dob, pid.sex, pid.citizenship, pid.years, pid.ageText], ['1985-03-15', 'Male', 'SA citizen', 41, '41 years, 8 months']);
+assert.strictEqual(parseSAID(luhn('850315499908'), NOW).sex, 'Female', 'sequence < 5000 is female');
+assert.strictEqual(parseSAID(luhn('260101500918'), NOW).dob, '2026-01-01', 'this century when that is in the past');
+assert.strictEqual(parseSAID(luhn('261215500908'), NOW).dob, '1926-12-15', 'last century when this century would be in the future');
+assert.strictEqual(parseSAID(luhn('261115500908'), NOW).ageText, '17 days', 'newborn age in days');
+assert.strictEqual(parseSAID(luhn('250601500908'), NOW).ageText, '18 months', 'under 2 in months');
+assert(/13 digits/.test(parseSAID('85031550090', NOW).error));
+assert(/real date/.test(parseSAID('8513155009087', NOW).error));
+assert(/Digit 11/.test(parseSAID('8503155009382', NOW).error));
+assert(/check digit/.test(parseSAID(luhn('850315500908').slice(0, 12) + ((+luhn('850315500908')[12] + 1) % 10), NOW).error));
+assert(/digits only/.test(parseSAID('85031550090AB', NOW).error));
+
 assert.strictEqual(normPhone('082 123 4567'), '+27821234567');
 assert.strictEqual(normPhone('+27 82 123 4567'), '+27821234567');
 assert.strictEqual(normPhone('12345'), '');

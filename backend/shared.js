@@ -34,13 +34,23 @@ var VA_OPTIONS = SNELLEN.slice().reverse().map(function (d) { return '6/' + d; }
 // Tumbling-E height for Snellen 6/denom at a test distance: the whole letter subtends 5 arc minutes at 6/6.
 function eHeightMm(denom, distMm) { return distMm * Math.tan((5 / 60) * (denom / 6) * Math.PI / 180); }
 
-// One step of the screen VA test. Each line shows up to 3 letters: 2 right passes it, 2 wrong ends the test.
-// state: { line, right, wrong, best, done }, best = smallest passed denominator (or null)
-function vaStep(s, correct) {
-  s = { line: s.line, right: s.right + (correct ? 1 : 0), wrong: s.wrong + (correct ? 0 : 1), best: s.best, done: false };
-  if (s.right >= 2) { s.best = SNELLEN[s.line]; s.line++; s.right = s.wrong = 0; s.done = s.line >= SNELLEN.length; }
-  else if (s.wrong >= 2) s.done = true;
-  return s;
+// One answer in the screen VA test (examiner taps Yes = patient got it right, No = wrong).
+// Yes: go one size smaller. First No at a size: show one size LARGER, and after a Yes there, this size again
+// (on the largest line: another letter the same size). Second No at a size: VA = the size above it, which was just confirmed.
+// state: { line, miss: {line: count}, target, best, done }; best = smallest Snellen denominator read (null = below 6/60)
+var VA_START = { line: 0, miss: {}, target: null, best: null, done: false };
+function vaStep(s, yes) {
+  var n = { line: s.line, miss: Object.assign({}, s.miss), target: s.target, best: s.best, done: false }, k = n.line;
+  if (yes) {
+    if (n.target != null && k < n.target) { n.line = n.target; n.target = null; return n; }   // larger one confirmed: retry the smaller size
+    n.best = SNELLEN[k];
+    if (k === SNELLEN.length - 1) n.done = true; else n.line = k + 1;
+    return n;
+  }
+  n.miss[k] = (n.miss[k] || 0) + 1;
+  if (n.miss[k] >= 2) { n.done = true; n.best = k ? SNELLEN[k - 1] : null; return n; }
+  if (k > 0) { n.target = k; n.line = k - 1; }
+  return n;
 }
 
 // SA ID: YYMMDD SSSS C A Z — valid date, citizenship digit 0-2, Luhn check digit.

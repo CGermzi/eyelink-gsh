@@ -545,103 +545,79 @@ function NewReferral({ d, sync }) {
   </main>`;
 }
 
-// ---------- screen VA test: tumbling E at 2 m, letter sizes from a bank-card screen calibration ----------
+// ---------- screen VA test: tumbling E at 2 m, examiner taps Yes / No ----------
 
-const CAL_KEY = 'eyelink-screen-cal', VA_DIST_MM = 2000, CARD_W_MM = 53.98, CARD_H_MM = 85.6;   // ID-1 card (bank card, SA ID / licence card) held upright
-const screenSig = () => screen.width + 'x' + screen.height + '@' + devicePixelRatio;   // new phone, or browser zoom changed: calibrate again
-const loadCal = () => { try { const c = JSON.parse(localStorage.getItem(CAL_KEY)); return c && c.sig === screenSig() ? c : null; } catch (e) { return null; } };
+const VA_DIST_MM = 2000;
+const DIR_NAME = ['RIGHT →', 'DOWN ↓', 'LEFT ←', 'UP ↑'];   // the way the E's bars point
+
+// Screen density in CSS px per mm, estimated from what the browser reports (no calibration step).
+// ponytail: browsers don't expose physical screen size. iPhones are ~6.0 px/mm (3x screens) or ~6.4 (2x);
+// Android phones are ~65-71 mm wide, so short side / 67 mm. Expect ±5-10%, well under one Snellen line (~25-50%).
+function screenPxPerMm() {
+  const ua = navigator.userAgent, short = Math.min(screen.width, screen.height), dpr = devicePixelRatio || 1;
+  if (/iPad/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) return 5.2;
+  if (/iPhone|iPod/.test(ua)) return dpr >= 3 ? 6.04 : 6.42;
+  if (/Android/.test(ua)) return short >= 600 ? short / 150 : short / 67;   // tablet ≈ 150 mm across
+  return 96 / 25.4;   // computer: nominal CSS pixel, monitors vary
+}
 
 function VATest({ eye, onDone, onClose }) {
-  const [cal, setCal] = useState(loadCal);
-  const [phase, setPhase] = useState(cal ? 'setup' : 'calibrate');
-  const [cardPx, setCardPx] = useState(cal ? cal.pxPerMm * CARD_W_MM : 300);
-  const [s, setS] = useState({ line: 0, right: 0, wrong: 0, best: null, done: false });
-  const [dir, setDir] = useState(0);   // 0 right, 1 down, 2 left, 3 up: the way the E's bars open
-  const start = useRef(null);
+  const [phase, setPhase] = useState('setup');
+  const [s, setS] = useState(VA_START);
+  const [dir, setDir] = useState(0);   // 0 right, 1 down, 2 left, 3 up
   const name = eye === 'R' ? 'RIGHT' : 'LEFT', other = eye === 'R' ? 'LEFT' : 'RIGHT';
   const newDir = prev => { let x; do x = Math.floor(Math.random() * 4); while (x === prev); return x; };
+  const phone = /iPhone|iPod|Android/.test(navigator.userAgent);
+  const zoomed = window.visualViewport && Math.abs(visualViewport.scale - 1) > 0.01;
 
-  const answer = a => {
-    if (phase !== 'test') return;
-    try { navigator.vibrate && navigator.vibrate(40); } catch (e) {}   // tells the examiner the swipe registered, without revealing right/wrong
-    const ns = vaStep(s, a === dir);
+  const answer = yes => {
+    try { navigator.vibrate && navigator.vibrate(30); } catch (e) {}
+    const ns = vaStep(s, yes);
     setS(ns);
     if (ns.done) setPhase('result'); else setDir(newDir(dir));
   };
-  const latest = useRef(); latest.current = answer;   // the key listener always scores against the letter on screen now
-  useEffect(() => {
-    const k = e => { const a = { ArrowRight: 0, ArrowDown: 1, ArrowLeft: 2, ArrowUp: 3 }[e.key]; if (a !== undefined) { e.preventDefault(); latest.current(a); } };
-    addEventListener('keydown', k);
-    return () => removeEventListener('keydown', k);
-  }, []);
-  const down = e => { start.current = [e.clientX, e.clientY]; };
-  const up = e => {
-    if (!start.current) return;
-    const dx = e.clientX - start.current[0], dy = e.clientY - start.current[1];
-    start.current = null;
-    if (Math.max(Math.abs(dx), Math.abs(dy)) < 30) return;   // a tap, not a swipe
-    answer(Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 0 : 2) : (dy > 0 ? 1 : 3));
-  };
-  const saveCal = () => {
-    const c = { pxPerMm: cardPx / CARD_W_MM, sig: screenSig() };
-    try { localStorage.setItem(CAL_KEY, JSON.stringify(c)); } catch (e) {}
-    setCal(c); setPhase('check');
-  };
-  const begin = () => { setS({ line: 0, right: 0, wrong: 0, best: null, done: false }); setDir(newDir(-1)); setPhase('test'); };
-  const zoomed = window.visualViewport && Math.abs(visualViewport.scale - 1) > 0.01;
+  const begin = () => { setS(VA_START); setDir(newDir(-1)); setPhase('test'); };
   const close = html`<button type="button" class="link vat-close" onClick=${onClose}>✕ Close</button>`;
-
-  if (phase === 'calibrate') return html`<div class="vat">${close}
-    <h3>Set up this screen (once per phone)</h3>
-    <p>Hold a <b>bank card</b> (or SA ID card / driver's licence) <b>upright</b> flat against the screen, over the blue box. Drag the slider until the box is <b>exactly</b> the card's size.</p>
-    <div class="cal-box" style=${{ width: cardPx + 'px', height: cardPx * CARD_H_MM / CARD_W_MM + 'px' }}></div>
-    <div class="row">
-      <button type="button" class="btn alt sm" onClick=${() => setCardPx(cardPx - 0.5)}>−</button>
-      <input type="range" min="150" max="500" step="0.5" value=${cardPx} onInput=${e => setCardPx(+e.target.value)} />
-      <button type="button" class="btn alt sm" onClick=${() => setCardPx(cardPx + 0.5)}>+</button>
-    </div>
-    <button type="button" class="btn big" onClick=${saveCal}>The box matches the card</button>
-  </div>`;
-
-  if (phase === 'check') return html`<div class="vat">${close}
-    <h3>Screen calibrated</h3>
-    <p>Optional check: with a ruler, this bar should measure <b>5.0 cm</b>.</p>
-    <div class="cal-bar" style=${{ width: 50 * cal.pxPerMm + 'px' }}></div>
-    <div class="row"><button type="button" class="btn alt" onClick=${() => setPhase('calibrate')}>Recalibrate</button>
-      <button type="button" class="btn" onClick=${() => setPhase('setup')}>Correct, continue</button></div>
-  </div>`;
 
   if (phase === 'setup') return html`<div class="vat">${close}
     <h3>Test the ${name} eye</h3>
+    ${!phone && html`<div class="alert">This test is made for phones. On a computer screen the letter sizes may be wrong.</div>`}
     ${zoomed && html`<div class="alert">The page is zoomed in. Pinch back to normal size first, or the letters will be the wrong size.</div>`}
     <ol>
       <li>Bright room, phone <b>brightness at maximum</b>.</li>
       <li>Patient wears their <b>distance glasses</b> if they have them.</li>
       <li>Cover the patient's <b>${other}</b> eye fully, without pressing on it.</li>
-      <li>Hold the phone at the patient's eye level, screen facing them, <b>exactly 2 metres</b> away. Measure it: about 3 adult steps is only a rough guide.</li>
-      <li>The patient points (or says) which way the <b>bars of the E</b> point: up, down, left or right. <b>Swipe on the screen</b> the same way. If they're unsure, ask them to guess.</li>
-      <li>The phone buzzes after each swipe. The test stops by itself.</li>
+      <li>Hold the phone at the patient's eye level, screen facing them, <b>2 metres</b> away (about 3 adult steps; measure it if you can).</li>
+      <li>The patient says or points which way the <b>bars of the E</b> point. The correct answer is shown small above the buttons: tap <b>Yes</b> if they were right, <b>No</b> if wrong or they can't see it.</li>
+      <li>After a No, EyeLink shows a bigger letter, then the same size again, before deciding the VA.</li>
     </ol>
     <button type="button" class="btn big" onClick=${begin}>Start test</button>
-    <button type="button" class="link" onClick=${() => setPhase('calibrate')}>Recalibrate screen</button>
   </div>`;
 
   if (phase === 'test') {
-    const px = eHeightMm(SNELLEN[s.line], VA_DIST_MM) * cal.pxPerMm;
-    return html`<div class="vat test" onPointerDown=${down} onPointerUp=${up}>
-      <small class="vat-cap">${name} eye · line 6/${SNELLEN[s.line]} · swipe the way the patient points</small>
-      <svg viewBox="0 0 5 5" width=${px} height=${px} style=${{ transform: 'rotate(' + dir * 90 + 'deg)' }} aria-hidden="true">
-        <path d="M0 0h5v1H1v1h4v1H1v1h4v1H0z" fill="#000" />
-      </svg>
-      <button type="button" class="link vat-close" onPointerDown=${e => e.stopPropagation()} onClick=${() => setPhase('setup')}>Stop</button>
+    const px = eHeightMm(SNELLEN[s.line], VA_DIST_MM) * screenPxPerMm();
+    return html`<div class="vat test">
+      <small class="vat-cap">${name} eye · 6/${SNELLEN[s.line]}</small>
+      <button type="button" class="link vat-close" onClick=${() => setPhase('setup')}>Stop</button>
+      <div class="vat-e">
+        <svg viewBox="0 0 5 5" width=${px} height=${px} style=${{ transform: 'rotate(' + dir * 90 + 'deg)' }} aria-hidden="true">
+          <path d="M0 0h5v1H1v1h4v1H1v1h4v1H0z" fill="#000" />
+        </svg>
+      </div>
+      <div class="vat-answer">
+        <small>Correct answer: <b>${DIR_NAME[dir]}</b></small>
+        <div class="row">
+          <button type="button" class="btn big no" onClick=${() => answer(false)}>✗ No</button>
+          <button type="button" class="btn big yes" onClick=${() => answer(true)}>✓ Yes</button>
+        </div>
+      </div>
     </div>`;
   }
 
-  // result
   const hand = ['CF 6m', 'CF 3m', 'CF 1m', 'HM', 'LP', 'NLP'];
   return html`<div class="vat">${close}
     ${s.best ? html`<h3>${name} eye: 6/${s.best}</h3>
-        <p class="muted">Smallest line read correctly (2 of 3 letters) at 2 m on a calibrated screen.</p>
+        <p class="muted">Smallest size read at 2 m, confirmed after any miss.</p>
         <button type="button" class="btn big" onClick=${() => onDone('6/' + s.best, 'EyeLink screen test (tumbling E, 2 m)')}>Use 6/${s.best}</button>`
       : html`<h3>${name} eye: could not read 6/60</h3>
         <p>Test by hand and choose the result:</p>

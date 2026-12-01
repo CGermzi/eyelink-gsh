@@ -1,0 +1,6 @@
+.claude/
+*.xlsx
+*.csv
+DEPLOY_TODO.md
+.clasp.json
+logo.bmp

@@ -1,0 +1,823 @@
+import { html, render, useState, useEffect, useRef } from 'https://unpkg.com/htm@3.1.1/preact/standalone.module.js';
+
+// TRIAGE, TRIAGE_INFO, ROLES, RECEIVERS, PROFESSIONS, validSAID, normPhone come from backend/shared.js
+const RED_MS = 15 * 60 * 1000;
+const STATUS_LABEL = { sent: 'Awaiting response', accepted: 'Accepted', advised: 'Management advised' };
+const FB = 'https://www.gstatic.com/firebasejs/10.12.2/';
+
+// ---------- plumbing ----------
+
+async function api(action, data = {}) {
+  const res = await fetch(CONFIG.API_URL, { method: 'POST', body: JSON.stringify({ action, token: localStorage.getItem('token'), ...data }) });
+  const j = await res.json();
+  if (j.error === 'AUTH') { localStorage.removeItem('token'); location.hash = ''; location.reload(); }
+  if (j.error) throw new Error(j.error);
+  return j;
+}
+
+function useHash() {
+  const [h, setH] = useState(location.hash);
+  useEffect(() => { const f = () => setH(location.hash); addEventListener('hashchange', f); return () => removeEventListener('hashchange', f); }, []);
+  return h;
+}
+
+const go = h => { location.hash = h; };
+const fmt = ts => {
+  if (!ts) return '';
+  const d = new Date(ts), today = new Date().toDateString() === d.toDateString();
+  return d.toLocaleString('en-ZA', today ? { hour: '2-digit', minute: '2-digit' } : { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+};
+const tel = p => p ? html`<a href=${'tel:' + p}>${p}</a>` : '';
+const withTel = s => String(s || '').split(/(0\d{2} \d{3} \d{4})/).map((x, i) => i % 2 ? html`<a href=${'tel:' + x.replace(/ /g, '')}>${x}</a>` : x);
+const isEsc = r => r.triage === 'red' && r.status === 'sent' && !r.firstResponseAt && Date.now() - r.created > RED_MS;
+
+function buzz(urgent) {
+  try { navigator.vibrate && navigator.vibrate(urgent ? [600, 200, 600, 200, 600] : [250, 100, 250]); } catch (e) {}
+  try {
+    const a = new AudioContext(), o = a.createOscillator(), g = a.createGain();
+    o.frequency.value = urgent ? 880 : 660; o.connect(g); g.connect(a.destination);
+    g.gain.value = 0.15; o.start(); o.stop(a.currentTime + (urgent ? 0.6 : 0.2));
+  } catch (e) {}
+}
+
+// Images are shrunk on the phone before upload (1600px JPEG) so the sheet/Drive stay small and uploads are fast on mobile data.
+async function prepFile(file) {
+  if (/^image\//.test(file.type)) {
+    try {
+      const bmp = await createImageBitmap(file), s = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
+      const c = document.createElement('canvas');
+      c.width = Math.round(bmp.width * s); c.height = Math.round(bmp.height * s);
+      c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+      return { name: file.name.replace(/\.\w+$/, '') + '.jpg', mime: 'image/jpeg', data: c.toDataURL('image/jpeg', 0.85).split(',')[1] };
+    } catch (e) { /* e.g. HEIC on desktop Chrome: upload as-is */ }
+  }
+  if (file.size > 25e6) throw new Error(file.name + ' is larger than 25 MB');
+  const data = await new Promise((ok, bad) => { const r = new FileReader(); r.onload = () => ok(r.result.split(',')[1]); r.onerror = bad; r.readAsDataURL(file); });
+  return { name: file.name, mime: file.type || 'application/octet-stream', data };
+}
+
+// Drainage engine reused from CapeRefer, so fixes made there reach EyeLink without copying the list.
+// ponytail: cuts CapeRefer's inline script at its markers; add a /* drainage:end */ marker there (or move it to drainage.js) if it gets restructured
+const CAPEREFER = 'https://cgermzi.github.io/drainage-referral/';
+let drainP;
+const drainage = () => drainP || (drainP = fetch(CAPEREFER).then(r => r.text()).then(h => {
+  const a = h.indexOf('/* drainage:start */'), e = h.indexOf('/* drainage:end */', a), b = e > 0 ? e : h.indexOf('\nconst $ = ', a);
+  if (a < 0 || b < 0) throw new Error('CapeRefer layout changed');
+  return new Function(h.slice(a, b) + '\nreturn { drainLookup, drainSuggest, drainRoute };')();
+}).catch(err => { console.warn('drainage', err); drainP = null; return null; }));
+
+async function uploadAll(fileList) {
+  const out = [];
+  for (const f of fileList) out.push((await api('uploadFile', await prepFile(f))).file);
+  return out;
+}
+
+// ---------- push notifications ----------
+
+async function initPush(onMessage) {
+  if (!CONFIG.FIREBASE || !('serviceWorker' in navigator) || Notification.permission !== 'granted') return false;
+  const { initializeApp } = await import(FB + 'firebase-app.js');
+  const fm = await import(FB + 'firebase-messaging.js');
+  const m = fm.getMessaging(initializeApp(CONFIG.FIREBASE));
+  const pushToken = await fm.getToken(m, { vapidKey: CONFIG.VAPID_KEY, serviceWorkerRegistration: await navigator.serviceWorker.ready });
+  if (pushToken !== localStorage.getItem('pushToken')) { await api('registerPush', { pushToken }); localStorage.setItem('pushToken', pushToken); }
+  fm.onMessage(m, onMessage);
+  return true;
+}
+
+async function enablePush() {
+  if (!CONFIG.FIREBASE) return alert('Notifications are not set up on the server yet.');
+  if (!('Notification' in window)) return alert('On iPhone: tap Share, then "Add to Home Screen", open EyeLink from the home screen and try again.');
+  if (await Notification.requestPermission() !== 'granted') return alert('Notifications are blocked. Allow them for this site in your browser settings.');
+  try { await initPush(() => {}); alert('Notifications are on for this device.'); } catch (e) { alert('Could not turn on notifications: ' + e.message); }
+}
+
+// ---------- app ----------
+
+function App() {
+  const [token, setToken] = useState(localStorage.getItem('token'));
+  if (!token) return html`<${Auth} onToken=${t => { localStorage.setItem('token', t); setToken(t); }} />`;
+  return html`<${Main} />`;
+}
+
+function Main() {
+  const hash = useHash();
+  const [d, setD] = useState(null);
+  const [thread, setThread] = useState(null);
+  const openId = (hash.match(/^#\/r\/(.+)/) || [])[1];
+  const v = useRef(null), open = useRef(openId), seen = useRef(null), unread = useRef({}), esc = useRef({});
+  open.current = openId;
+
+  const sync = async force => {
+    try {
+      const r = await api('sync', { v: force ? null : v.current, openId: open.current });
+      if (r.same) return setD(x => x && { ...x, status: r.status });
+      v.current = r.v;
+      setD(r);
+      if (r.thread && r.thread.ref.id === open.current) setThread(r.thread);
+    } catch (e) { console.warn(e); }
+  };
+
+  useEffect(() => {
+    sync(true);
+    const t = setInterval(() => { if (!document.hidden) sync(); }, 10000);
+    const vis = () => { if (!document.hidden) sync(); };
+    document.addEventListener('visibilitychange', vis);
+    initPush(() => { buzz(true); sync(true); }).catch(e => console.warn('push', e));
+    return () => { clearInterval(t); document.removeEventListener('visibilitychange', vis); };
+  }, []);
+
+  useEffect(() => {
+    setThread(null);
+    if (openId) api('open', { id: openId }).then(setThread).catch(e => { alert(e.message); go(''); });
+  }, [openId]);
+
+  // in-app alerts: new referral for the on-call doctor, new unread messages, red unanswered every 15 min
+  useEffect(() => {
+    if (!d) return;
+    const onCall = d.status.oncall && d.status.oncall.id === d.me.id;
+    if (seen.current) {
+      const fresh = d.refs.filter(r => !seen.current.has(r.id));
+      const newUnread = d.refs.some(r => r.unread && !unread.current[r.id] && seen.current.has(r.id));
+      if ((onCall && fresh.length) || newUnread) buzz(fresh.some(r => r.triage === 'red'));
+    }
+    seen.current = new Set(d.refs.map(r => r.id));
+    unread.current = Object.fromEntries(d.refs.map(r => [r.id, r.unread]));
+  }, [d]);
+
+  useEffect(() => {
+    const t = setInterval(() => {
+      if (!d || !(d.status.oncall && d.status.oncall.id === d.me.id)) return;
+      d.refs.forEach(r => {
+        if (!isEsc(r)) return;
+        const lvl = Math.floor((Date.now() - r.created) / RED_MS);
+        if (esc.current[r.id] !== lvl) { esc.current[r.id] = lvl; buzz(true); setD(x => ({ ...x })); }
+      });
+    }, 20000);
+    return () => clearInterval(t);
+  }, [d]);
+
+  if (!d) return html`<div class="center muted">Loading EyeLink…</div>`;
+  const props = { d, sync };
+  const page = openId ? html`<${Thread} ...${props} t=${thread} setT=${setThread} />`
+    : hash === '#/new' ? html`<${NewReferral} ...${props} />`
+    : hash === '#/oncall' ? html`<${OnCall} ...${props} />`
+    : hash === '#/approvals' ? html`<${Approvals} ...${props} />`
+    : hash === '#/me' ? html`<${Me} ...${props} />`
+    : html`<${List} ...${props} />`;
+  return html`<${Header} d=${d} hash=${hash} />${page}`;
+}
+
+function Header({ d, hash }) {
+  const st = d.status, staff = d.me.role !== 'referrer';
+  const tab = (h, label, badge) => html`<a class=${'tab' + ((hash || '#') === (h || '#') ? ' on' : '')} href=${h || '#'}>${label}${badge ? html`<b class="badge">${badge}</b>` : ''}</a>`;
+  return html`<header>
+    <div class="bar">
+      <a href="#" class="brand"><img src="icon.svg" alt="" /> EyeLink <span>GSH</span></a>
+      <a href=${staff ? '#/oncall' : '#'} class=${'pill ' + (st.online ? 'ok' : 'off')}>
+        ${st.online ? 'Receiving' : 'Offline'}${st.online && staff ? ' · ' + st.oncall.name.split(' (')[0] : ''}
+      </a>
+    </div>
+    <nav>
+      ${tab('', 'Referrals', d.refs.filter(r => r.unread).length)}
+      ${staff && tab('#/oncall', 'On call')}
+      ${d.me.role === 'consultant' && tab('#/approvals', 'Approvals', d.pending)}
+      ${tab('#/me', 'Me')}
+    </nav>
+  </header>`;
+}
+
+// ---------- referral lists ----------
+
+function Item({ r }) {
+  return html`<a class=${'item' + (isEsc(r) ? ' esc' : '')} href=${'#/r/' + r.id}>
+    <i class=${'dot ' + r.triage}></i>
+    <div class="grow">
+      <div class="row"><b>${r.patient}</b><small class="muted">${fmt(r.lastMsgAt || r.created)}</small></div>
+      <div class="muted ell">${r.reason}</div>
+      <div class="row"><small>${isEsc(r) ? html`<b class="red-t">Unanswered ${Math.floor((Date.now() - r.created) / 60000)} min</b>` : STATUS_LABEL[r.status]}${r.assignee ? ' · ' + r.assignee.split(' (')[0] : ''}</small>
+        ${r.unread && html`<b class="badge">new</b>`}</div>
+      <small class="muted ell">${r.lastMsg || r.referrer}</small>
+    </div>
+  </a>`;
+}
+
+function List({ d }) {
+  const staff = d.me.role !== 'referrer';
+  const [q, setQ] = useState(''), [mine, setMine] = useState(false), [older, setOlder] = useState(null), [draft, setDraft] = useState(null);
+  useEffect(() => { if (!staff) api('getDraft').then(setDraft).catch(() => {}); }, []);
+
+  if (!staff) {
+    const refs = [...d.refs].sort((a, b) => (b.lastMsgAt || b.created) - (a.lastMsgAt || a.created));
+    const draftOk = draft && draft.startedAt && Date.now() - draft.startedAt < 864e5;
+    return html`<main>
+      ${!d.status.online && html`<div class="alert">${withTel(d.status.message)}</div>`}
+      ${d.status.online || draftOk
+        ? html`<a class="btn big" href="#/new">${draft && draft.startedAt ? 'Continue draft referral' : '+ New referral'}</a>`
+        : html`<button class="btn big" disabled>Not accepting referrals</button>`}
+      <h3>My referrals</h3>
+      ${refs.length ? refs.map(r => html`<${Item} r=${r} />`) : html`<p class="muted">No referrals yet.</p>`}
+    </main>`;
+  }
+
+  const rank = r => TRIAGE.indexOf(r.triage);
+  const match = r => !q || [r.id, r.patient, r.idNumber, r.folderNumber, r.referrer, r.referrerInstitution, r.reason].join(' ').toLowerCase().includes(q.toLowerCase());
+  const refs = (older || d.refs).filter(r => match(r) && (!mine || r.assigneeId === d.me.id));
+  const waiting = refs.filter(r => r.status === 'sent').sort((a, b) => (isEsc(b) - isEsc(a)) || (rank(a) - rank(b)) || (a.created - b.created));
+  const rest = refs.filter(r => r.status !== 'sent').sort((a, b) => (b.lastMsgAt || b.created) - (a.lastMsgAt || a.created));
+  const searchOld = async e => { e.preventDefault(); if (q.length >= 2) setOlder((await api('search', { q })).refs); };
+  return html`<main>
+    <form class="search" onSubmit=${searchOld}>
+      <input type="search" placeholder="Search name, ID, folder no., referrer…" value=${q} onInput=${e => { setQ(e.target.value); setOlder(null); }} />
+      <label class="chk"><input type="checkbox" checked=${mine} onChange=${e => setMine(e.target.checked)} /> Mine</label>
+    </form>
+    ${q.length >= 2 && !older && html`<button class="link" onClick=${searchOld}>Search all history for "${q}"</button>`}
+    <h3>Awaiting response (${waiting.length})</h3>
+    ${waiting.length ? waiting.map(r => html`<${Item} r=${r} />`) : html`<p class="muted">Nothing waiting.</p>`}
+    <h3>Recent</h3>
+    ${rest.map(r => html`<${Item} r=${r} />`)}
+  </main>`;
+}
+
+// ---------- one referral: details + chat ----------
+
+const fileCache = new Map();
+function Att({ f }) {
+  const [url, setUrl] = useState(fileCache.get(f.id));
+  useEffect(() => {
+    if (url) return;
+    api('getFile', { id: f.id }).then(r => {
+      const bin = atob(r.data), a = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
+      const u = URL.createObjectURL(new Blob([a], { type: r.mime }));
+      fileCache.set(f.id, u); setUrl(u);
+    }).catch(() => setUrl('error'));
+  }, [f.id]);
+  if (!url) return html`<span class="att muted">Loading ${f.name}…</span>`;
+  if (url === 'error') return html`<span class="att muted">Can't open ${f.name}</span>`;
+  if (/^image\//.test(f.mime)) return html`<a href=${url} target="_blank"><img class="att" src=${url} alt=${f.name} /></a>`;
+  if (/^video\//.test(f.mime)) return html`<video class="att" src=${url} controls playsinline></video>`;
+  return html`<a class="att" href=${url} target="_blank">📄 ${f.name}</a>`;
+}
+
+const TICK = { sent: html`<span class="tick">✓</span>`, delivered: html`<span class="tick">✓✓</span>`, read: html`<span class="tick read">✓✓</span>` };
+
+function Thread({ d, t, setT }) {
+  const [text, setText] = useState(''), [files, setFiles] = useState([]), [busy, setBusy] = useState(''), [panel, setPanel] = useState('');
+  const end = useRef();
+  useEffect(() => { end.current && end.current.scrollIntoView(); }, [t && t.msgs.length]);
+  if (!t) return html`<main class="center muted">Loading referral…</main>`;
+  const r = t.ref, staff = d.me.role !== 'referrer';
+  const act = async (label, fn) => { setBusy(label); try { setT(await fn()); } catch (e) { alert(e.message); } setBusy(''); };
+
+  const send = e => { e.preventDefault(); act('Sending…', async () => {
+    const res = await api('sendMessage', { id: r.id, text, fileIds: files.map(f => f.id) });
+    setText(''); setFiles([]); return res;
+  }); };
+  const attach = async e => { setBusy('Uploading…'); try { setFiles([...files, ...await uploadAll(e.target.files)]); } catch (err) { alert(err.message); } setBusy(''); e.target.value = ''; };
+  const outcome = e => { e.preventDefault(); const f = Object.fromEntries(new FormData(e.target)); act('Saving…', async () => { const res = await api(panel, { id: r.id, ...f }); setPanel(''); return res; }); };
+
+  return html`<main class="thread">
+    <div class="thead">
+      <a href="#" class="back">‹</a>
+      <i class=${'dot ' + r.triage}></i>
+      <div class="grow"><b>${r.patientName} ${r.patientSurname}</b><br /><small>${TRIAGE_INFO[r.triage].label} · ${STATUS_LABEL[r.status]} · ${r.id}</small></div>
+    </div>
+    ${!staff && r.triage === 'red' && r.status === 'sent' && !r.firstResponseAt && html`<div class="alert"><b>RED referral.</b> Please call if there is no response within 15 minutes:
+      ${d.status.oncall ? html` ${d.status.oncall.name} ${tel(d.status.oncall.phone)}` : withTel(d.status.message)}</div>`}
+    <details class="card">
+      <summary>Patient & referral details</summary>
+      <dl>
+        <dt>ID number</dt><dd>${r.idNumber || html`None: ${r.noIdReason} (foreign national: ${r.foreigner}) ${r.docNumber}`}</dd>
+        <dt>Folder no.</dt><dd>${r.folderNumber}</dd>
+        <dt>Address</dt><dd>${r.address}, ${r.suburb}${r.facility ? ' · drains to ' + r.facility : ''}</dd>
+        <dt>Occupation</dt><dd>${r.occupation}</dd>
+        ${r.patientPhone && html`<dt>Patient cell</dt><dd>${tel(r.patientPhone)}</dd>`}
+        <dt>Reason</dt><dd>${r.reason}</dd>
+        <dt>VA right</dt><dd><b>${r.vaRight}</b>${r.vaRightNote && html`<br /><small class="muted">${r.vaRightNote}</small>`}</dd>
+        <dt>VA left</dt><dd><b>${r.vaLeft}</b>${r.vaLeftNote && html`<br /><small class="muted">${r.vaLeftNote}</small>`}</dd>
+        <dt>Summary</dt><dd class="pre">${r.clinicalSummary}</dd>
+        <dt>Questions</dt><dd class="pre"><b>${r.questions}</b></dd>
+        <dt>Referred by</dt><dd>${r.referrer}, ${r.referrerInstitution} · ${tel(r.referrerPhone)}<br /><small>${fmt(r.created)}</small></dd>
+        ${r.assignee && html`<dt>GSH doctor</dt><dd>${r.assignee} · ${tel(r.assigneePhone)}</dd>`}
+        ${r.status === 'accepted' && html`<dt>Appointment</dt><dd><b>${new Date(r.apptDate).toLocaleDateString('en-ZA', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })}, ${r.clinic}</b></dd>`}
+      </dl>
+      <div class="atts">${r.files.map(f => html`<div class="thumb">${f.eye && html`<small><b>${f.eye === 'R' ? 'Right eye' : 'Left eye'}</b></small>`}<${Att} f=${f} /></div>`)}</div>
+    </details>
+
+    <div class="msgs">
+      ${t.msgs.map(m => m.kind === 'system' || m.kind === 'staff'
+        ? html`<div class=${'sys' + (m.kind === 'staff' ? ' staff' : '')}><span class="pre">${m.text}</span><small>${fmt(m.ts)}</small></div>`
+        : html`<div class=${'msg ' + (m.senderId === d.me.id ? 'me' : 'them') + (m.kind === 'intervention' ? ' interv' : '')}>
+            ${m.senderId !== d.me.id && html`<small class="who">${m.sender}${m.kind === 'intervention' ? ' · consultant intervention' : ''}</small>`}
+            ${m.text && html`<div class="pre">${m.text}</div>`}
+            ${m.files.map(f => html`<${Att} f=${f} />`)}
+            <small class="time">${fmt(m.ts)} ${m.tick && TICK[m.tick]}</small>
+          </div>`)}
+      <div ref=${end}></div>
+    </div>
+
+    ${t.can.outcome && html`<div class="actions">
+      <button class="btn sm" onClick=${() => setPanel(panel === 'accept' ? '' : 'accept')}>Accept + appointment</button>
+      <button class="btn sm alt" onClick=${() => setPanel(panel === 'advise' ? '' : 'advise')}>Management advised</button>
+    </div>`}
+    ${panel === 'accept' && html`<form class="card" onSubmit=${outcome}>
+      <label class="f"><span>Appointment date</span><input type="date" name="apptDate" required /></label>
+      <label class="f"><span>Clinic</span><input name="clinic" required placeholder="e.g. Eye casualty, Retina clinic" /></label>
+      <button class="btn">Accept referral</button></form>`}
+    ${panel === 'advise' && html`<form class="card" onSubmit=${outcome}>
+      <label class="f"><span>Management advised</span><textarea name="advice" rows="4" required></textarea></label>
+      <button class="btn">Send advice and close</button></form>`}
+
+    ${t.can.message ? html`<form class="composer" onSubmit=${send}>
+      ${t.can.intervene && html`<small class="interv-note">Not involved: your message will show as a consultant intervention.</small>`}
+      ${files.length > 0 && html`<small>${files.length} attachment(s) ready <button type="button" class="link" onClick=${() => setFiles([])}>remove</button></small>`}
+      <div class="row">
+        <label class="btn icon" title="Attach photo, video or PDF">📎<input type="file" hidden multiple accept="image/*,video/*,application/pdf" onChange=${attach} /></label>
+        <textarea rows="1" placeholder="Message" value=${text} onInput=${e => setText(e.target.value)}></textarea>
+        <button class="btn icon" disabled=${!!busy || (!text.trim() && !files.length)}>➤</button>
+      </div>
+      ${busy && html`<small class="muted">${busy}</small>`}
+    </form>`
+    : html`<p class="muted center">${staff ? 'View only: you are not involved in this referral.' : ''}</p>`}
+  </main>`;
+}
+
+// ---------- new referral ----------
+
+const STEPS = ['Your details', 'Patient', 'Triage', 'Clinical'];
+
+function NewReferral({ d, sync }) {
+  const [data, setData] = useState(null), [startedAt, setStartedAt] = useState(null), [D, setDrain] = useState(null);
+  const [err, setErr] = useState(''), [busy, setBusy] = useState(''), [saved, setSaved] = useState(''), [editMe, setEditMe] = useState(false);
+  const [openTri, setOpenTri] = useState(null), [vaTest, setVaTest] = useState(null);   // openTri null = open the chosen colour
+  const loaded = useRef(false), focusEl = useRef(el => el && el.focus()).current;   // stable ref: focuses once when the box appears
+  useEffect(() => {
+    api('getDraft').then(r => { setData(r.data || { files: [], step: 0 }); setStartedAt(r.startedAt || null); });
+    drainage().then(setDrain);
+  }, []);
+  useEffect(() => {   // autosave the draft to the cloud
+    if (!data) return;
+    if (!loaded.current) { loaded.current = true; return; }
+    const t = setTimeout(() => api('saveDraft', { data }).then(r => { setStartedAt(r.startedAt); setSaved('Draft saved ' + fmt(Date.now())); }).catch(e => setErr(e.message)), 1200);
+    return () => clearTimeout(t);
+  }, [data]);
+  useEffect(() => { scrollTo(0, 0); }, [data && data.step]);
+
+  if (!data) return html`<main class="center muted">Loading…</main>`;
+  const online = d.status.online, within = startedAt && Date.now() - startedAt < 864e5;
+  if (!online && !within) return html`<main><div class="alert">${withTel(d.status.message)}</div>
+    ${startedAt && html`<p>Your draft is older than 24 hours and can't be sent while referrals are offline.</p>
+      <button class="btn alt" onClick=${() => api('discardDraft').then(() => go(''))}>Discard draft</button>`}</main>`;
+
+  const me = d.me, step = data.step || 0;
+  const set = k => e => setData({ ...data, [k]: e.target.value });
+  const val = k => data[k] || '';
+  const idBad = data.idNumber && !validSAID(data.idNumber);
+  const routes = D && val('suburb') ? [...new Set(D.drainLookup(val('address') + ', ' + val('suburb')).paths.flatMap(p => p.areas.map(D.drainRoute)))] : [];
+  const sugg = D && val('suburb') ? [...new Set(D.drainSuggest(val('suburb')).list.map(a => a.area))].slice(0, 8) : [];
+  const attachTo = key => async e => {   // uploads run while the user keeps typing, so merge into the latest data
+    const list = [...e.target.files]; e.target.value = '';
+    setBusy('Uploading…');
+    try { const up = await uploadAll(list); setData(x => ({ ...x, [key]: [...(x[key] || []), ...up] })); } catch (x) { setErr(x.message); }
+    setBusy('');
+  };
+  const drop = (key, i) => setData({ ...data, [key]: data[key].filter((_, j) => j !== i) });
+  const goStep = n => { setErr(''); setData({ ...data, step: n }); };
+  const checks = [
+    () => !data.referrerConfirmed && 'Tick the box to confirm your details are correct',
+    () => (!data.noId && !validSAID(data.idNumber) && 'Enter a valid SA ID number, or tick "No SA ID number"')
+      || (data.noId && (!data.noIdReason || !data.foreigner) && 'Give the reason there is no ID number and whether the patient is a foreign national')
+      || (!normPhone(data.patientPhone) && 'Enter a valid patient cell number'),
+    () => (!data.triage && 'Tap a colour and pick a diagnosis, or choose Other and type it') || (!val('reason').trim() && 'Type the diagnosis'),
+    () => ((!VA_OPTIONS.includes(data.vaRight) || !VA_OPTIONS.includes(data.vaLeft)) && 'Choose the visual acuity for both eyes')
+      || (['vaRight', 'vaLeft'].some(k => data[k] === 'Cannot assess' && !val(k + 'Note').trim()) && 'Say why the VA cannot be assessed')
+      || (!(data.eyeR || []).length && 'Add a close-up photo of the right eye')
+      || (!(data.eyeL || []).length && 'Add a close-up photo of the left eye')
+  ];
+  const next = async e => {
+    e.preventDefault();
+    const bad = checks[step]();
+    if (bad) return setErr(bad);
+    if (step < 3) return goStep(step + 1);
+    const firstBad = checks.findIndex(c => c());
+    if (firstBad >= 0) return goStep(firstBad);
+    setErr(''); setBusy('Sending…');
+    try {
+      const r = await api('submitReferral', { data: { ...data, idNumber: data.noId ? '' : data.idNumber, facility: routes.join(' or ') } });
+      go('#/r/' + r.id);
+    } catch (x) { setErr(x.message); setBusy(''); }
+  };
+  const openC = openTri === null ? data.triage : openTri;
+  const pick = (c, reason, other) => { setData({ ...data, triage: c, reason, otherDx: other }); if (!other) setOpenTri(''); };
+  const F = (label, k, attrs = {}, hint) => html`<label class="f"><span>${label}${attrs.required ? ' *' : ''}</span>
+    ${attrs.rows ? html`<textarea ...${attrs} value=${val(k)} onInput=${set(k)}></textarea>` : html`<input ...${attrs} value=${val(k)} onInput=${set(k)} />`}
+    ${hint && html`<small>${hint}</small>`}</label>`;
+  const eyeName = e => e === 'R' ? 'Right eye' : 'Left eye';
+
+  const pages = [
+    // 1. confirm the referrer's own details
+    () => html`<fieldset><legend>Your details</legend>
+      <dl>
+        <dt>Name</dt><dd>${me.first} ${me.surname}</dd>
+        <dt>Profession</dt><dd>${me.profession}</dd>
+        <dt>Place of work</dt><dd>${me.institution}</dd>
+        <dt>Cell</dt><dd>${me.phone}</dd>
+        <dt>Email</dt><dd>${me.email}</dd>
+        ${me.hpcsa && html`<dt>HPCSA</dt><dd>${me.hpcsa}</dd>`}
+        ${me.degree && html`<dt>Qualification</dt><dd>${me.degree}</dd>`}
+      </dl>
+      <button type="button" class="link" onClick=${() => { setEditMe(true); setData({ ...data, referrerConfirmed: false }); }}>Something wrong? Edit my details</button>
+      <label class="chk confirm"><input type="checkbox" checked=${!!data.referrerConfirmed} onChange=${e => setData({ ...data, referrerConfirmed: e.target.checked })} />
+        My details are correct. GSH will contact me on this number.</label>
+    </fieldset>`,
+
+    // 2. patient: every field required
+    () => html`<fieldset><legend>Patient (all fields required)</legend>
+      ${F('Name', 'patientName', { required: true, autocomplete: 'off' })}
+      ${F('Surname', 'patientSurname', { required: true, autocomplete: 'off' })}
+      <label class="chk"><input type="checkbox" checked=${!!data.noId} onChange=${e => setData({ ...data, noId: e.target.checked })} /> No SA ID number</label>
+      ${!data.noId ? html`<label class="f"><span>SA ID number *</span>
+          <input inputmode="numeric" maxlength="13" value=${val('idNumber')} onInput=${set('idNumber')} class=${idBad ? 'bad' : ''} required />
+          ${idBad && html`<small class="red-t">Not a valid SA ID number: check the digits</small>`}</label>`
+        : html`${F('Reason there is no ID number', 'noIdReason', { required: true })}
+          <label class="f"><span>Foreign national? *</span><select onChange=${set('foreigner')} required>
+            <option value="">Choose…</option>${['Yes', 'No'].map(o => html`<option value=${o} selected=${val('foreigner') === o}>${o}</option>`)}</select></label>
+          ${data.foreigner === 'Yes' && F('Passport / permit / asylum document number', 'docNumber', { required: true }, 'Patient must bring this paperwork to GSH')}`}
+      ${F('Hospital folder number', 'folderNumber', { required: true }, 'Type NEW if the patient has never been to GSH')}
+      ${F('Patient cell number', 'patientPhone', { type: 'tel', required: true, placeholder: '082 123 4567' })}
+      ${F('Home address', 'address', { required: true })}
+      <label class="f"><span>Suburb *</span>
+        <input list="suburbs" value=${val('suburb')} onInput=${set('suburb')} required autocomplete="off" placeholder="Start typing to search" />
+        <datalist id="suburbs">${sugg.map(s => html`<option value=${s} />`)}</datalist>
+        ${routes.length ? html`<small class=${routes.every(x => /Groote Schuur/.test(x)) ? '' : 'red-t'}>Referral path (CapeRefer): <b>${routes.join(' or ')}</b>
+            ${!routes.some(x => /Groote Schuur/.test(x)) && html`<br />This area does not drain to Groote Schuur. Check before referring here.`}</small>`
+          : D && val('suburb').length > 3 && html`<small>Not found in the CapeRefer drainage list. Check the spelling.</small>`}
+      </label>
+      ${F('Occupation', 'occupation', { required: true })}
+    </fieldset>`,
+
+    // 3. triage: compact colour rows; tap one to open its diagnoses (or Other + type)
+    () => html`<p class="muted">Tap a colour to see its diagnoses.</p>
+      ${TRIAGE.map(c => {
+        const open = openC === c, chosen = data.triage === c;
+        return html`<div class=${'tri ' + c + (chosen ? ' on' : '') + (open ? ' open' : '')}>
+          <button type="button" class="tri-head" onClick=${() => setOpenTri(open ? '' : c)} aria-expanded=${open}>
+            <span class="grow"><b>${TRIAGE_INFO[c].label}</b> <small>${TRIAGE_INFO[c].target}</small><br />
+              ${chosen ? html`<small class="picked">✓ ${val('reason') || 'Other: type the diagnosis'}</small>`
+                : html`<small class="common">${TRIAGE_INFO[c].common}…</small>`}
+              ${open && html`<br /><small class="muted"><i>${TRIAGE_INFO[c].note}</i></small>`}</span>
+            <span class="chev">${open ? '▴' : '▾'}</span>
+          </button>
+          ${open && html`<div class="tri-body">
+            ${TRIAGE_INFO[c].examples.map(x => html`<button type="button" class=${'dx' + (chosen && !data.otherDx && data.reason === x ? ' on' : '')}
+              onClick=${() => pick(c, x, false)}>${x}</button>`)}
+            <button type="button" class=${'dx' + (chosen && data.otherDx ? ' on' : '')}
+              onClick=${() => pick(c, data.otherDx ? data.reason : '', true)}>Other (type diagnosis)</button>
+            ${chosen && data.otherDx && html`<input value=${val('reason')} onInput=${set('reason')} maxlength="300" placeholder="Type the diagnosis" ref=${focusEl} required />`}
+          </div>`}
+        </div>`;
+      })}
+      ${data.triage === 'red' && html`<div class="alert"><b>RED:</b> ${TRIAGE_INFO.red.note}</div>`}`,
+
+    // 4. clinical: VA both eyes, a photo of each eye, summary, questions
+    () => html`<div class=${'card triage on ' + data.triage}>
+        <b>${TRIAGE_INFO[data.triage].label}</b>: ${data.reason}<br /><small>${val('patientName')} ${val('patientSurname')} · ${data.noId ? 'no ID' : val('idNumber')} · ${val('suburb')}</small>
+      </div>
+      <fieldset><legend>Visual acuity *</legend>
+        <small class="muted">Distance VA with the patient's own glasses (or pinhole). No chart? Use the EyeLink screen test.</small>
+        ${['R', 'L'].map(e => {
+          const k = e === 'R' ? 'vaRight' : 'vaLeft';
+          return html`<div class="va">
+            <label class="f"><span>${eyeName(e)} *</span>
+              <select required onChange=${x => setData({ ...data, [k]: x.target.value, [k + 'Note']: '' })}>
+                <option value="">Choose…</option>${VA_OPTIONS.map(o => html`<option value=${o} selected=${val(k) === o}>${o}</option>`)}</select></label>
+            ${val(k) === 'Cannot assess' ? F('Why can it not be assessed?', k + 'Note', { required: true, placeholder: 'e.g. child too young, patient sedated, eye padded' })
+              : val(k + 'Note') && html`<small class="muted">${val(k + 'Note')}</small>`}
+            <button type="button" class="btn alt sm" onClick=${() => setVaTest(e)}>👁 Test ${eyeName(e).toLowerCase()} on this phone</button>
+          </div>`;
+        })}
+      </fieldset>
+      <fieldset><legend>Eye photos *</legend>
+        <details class="howto"><summary>How to take a good eye photo</summary><ol>
+          <li>Use the phone's <b>back camera</b> and turn the <b>flash off</b> (flash causes glare).</li>
+          <li>Use a <b>second light source</b>: a colleague's phone torch or a pen torch held to the side, about 45°, so the cornea and iris are lit without a reflection over the pupil.</li>
+          <li>Get <b>close</b>: 10-15 cm away, so the eye fills most of the photo. Tap the eye on the screen to focus.</li>
+          <li>Ask the patient to look straight ahead. Hold the lids open gently if needed. <b>Never press on the eye</b> (suspected open globe).</li>
+          <li>Take each eye separately, then zoom in to check the photo is sharp before adding it.</li>
+          <li>Lid lumps, squint or proptosis: add a photo of the whole face as well (under Other images).</li>
+        </ol></details>
+        ${['R', 'L'].map(e => {
+          const key = 'eye' + e, list = data[key] || [];
+          return html`<div class="slot"><b>${eyeName(e)} close-up *</b>
+            <div class="atts">${list.map((f, i) => html`<div class="thumb"><${Att} f=${f} /><button type="button" class="link" onClick=${() => drop(key, i)}>remove</button></div>`)}</div>
+            <label class="btn alt sm">📷 ${list.length ? 'Add another' : 'Take or choose photo'}<input type="file" hidden multiple accept="image/*" onChange=${attachTo(key)} /></label>
+          </div>`;
+        })}
+      </fieldset>
+      <fieldset><legend>Clinical</legend>
+        ${F('Clinical summary', 'clinicalSummary', { rows: 5, required: true, maxlength: 5000, placeholder: 'History, examination findings, IOP, relevant background' })}
+        ${F('Clinical questions to be addressed / reason for referral', 'questions', { rows: 3, required: true, maxlength: 3000, placeholder: 'What do you need GSH to answer or do?' })}
+        <b>Other images (optional)</b><br /><small class="muted">OCT, fundus photos, visual fields, face photo, video or PDF</small>
+        ${(data.files || []).map((f, i) => html`<div class="row"><small>📎 ${f.name}</small><button type="button" class="link" onClick=${() => drop('files', i)}>remove</button></div>`)}
+        <label class="btn alt sm">📎 Add file<input type="file" hidden multiple accept="image/*,video/*,application/pdf" onChange=${attachTo('files')} /></label>
+      </fieldset>
+      ${vaTest && html`<${VATest} eye=${vaTest} onClose=${() => setVaTest(null)}
+        onDone=${(va, note) => { const k = vaTest === 'R' ? 'vaRight' : 'vaLeft'; setData(x => ({ ...x, [k]: va, [k + 'Note']: note })); setVaTest(null); }} />`}`
+  ];
+
+  return html`<main>
+    <h2>New referral to GSH Ophthalmology</h2>
+    ${!online && html`<div class="alert">Referrals are offline, but you started this one ${fmt(startedAt)}: you can still send it until ${fmt(startedAt + 864e5)}.</div>`}
+    <ol class="steps">${STEPS.map((s, i) => html`<li class=${i === step ? 'on' : i < step ? 'done' : ''}
+      onClick=${() => i < step && goStep(i)}>${s}</li>`)}</ol>
+    ${step === 0 && editMe ? html`<${ProfileForm} me=${me} onCancel=${() => setEditMe(false)} onDone=${async () => { await sync(true); setEditMe(false); }} />`
+    : html`<form onSubmit=${next}>
+      ${pages[step]()}
+      ${err && html`<div class="alert">${err}</div>`}
+      <div class="row">
+        ${step > 0 ? html`<button type="button" class="btn alt" onClick=${() => goStep(step - 1)}>‹ Back</button>` : html`<span></span>`}
+        <button class="btn" disabled=${!!busy}>${busy || (step < 3 ? 'Next ›' : 'Send referral')}</button>
+      </div>
+      <div class="row"><small class="muted">${saved}</small>
+        <button type="button" class="link" onClick=${() => confirm('Discard this draft?') && api('discardDraft').then(() => go(''))}>Discard draft</button></div>
+    </form>`}
+  </main>`;
+}
+
+// ---------- screen VA test: tumbling E at 2 m, letter sizes from a bank-card screen calibration ----------
+
+const CAL_KEY = 'eyelink-screen-cal', VA_DIST_MM = 2000, CARD_W_MM = 53.98, CARD_H_MM = 85.6;   // ID-1 card (bank card, SA ID / licence card) held upright
+const screenSig = () => screen.width + 'x' + screen.height + '@' + devicePixelRatio;   // new phone, or browser zoom changed: calibrate again
+const loadCal = () => { try { const c = JSON.parse(localStorage.getItem(CAL_KEY)); return c && c.sig === screenSig() ? c : null; } catch (e) { return null; } };
+
+function VATest({ eye, onDone, onClose }) {
+  const [cal, setCal] = useState(loadCal);
+  const [phase, setPhase] = useState(cal ? 'setup' : 'calibrate');
+  const [cardPx, setCardPx] = useState(cal ? cal.pxPerMm * CARD_W_MM : 300);
+  const [s, setS] = useState({ line: 0, right: 0, wrong: 0, best: null, done: false });
+  const [dir, setDir] = useState(0);   // 0 right, 1 down, 2 left, 3 up: the way the E's bars open
+  const start = useRef(null);
+  const name = eye === 'R' ? 'RIGHT' : 'LEFT', other = eye === 'R' ? 'LEFT' : 'RIGHT';
+  const newDir = prev => { let x; do x = Math.floor(Math.random() * 4); while (x === prev); return x; };
+
+  const answer = a => {
+    if (phase !== 'test') return;
+    try { navigator.vibrate && navigator.vibrate(40); } catch (e) {}   // tells the examiner the swipe registered, without revealing right/wrong
+    const ns = vaStep(s, a === dir);
+    setS(ns);
+    if (ns.done) setPhase('result'); else setDir(newDir(dir));
+  };
+  const latest = useRef(); latest.current = answer;   // the key listener always scores against the letter on screen now
+  useEffect(() => {
+    const k = e => { const a = { ArrowRight: 0, ArrowDown: 1, ArrowLeft: 2, ArrowUp: 3 }[e.key]; if (a !== undefined) { e.preventDefault(); latest.current(a); } };
+    addEventListener('keydown', k);
+    return () => removeEventListener('keydown', k);
+  }, []);
+  const down = e => { start.current = [e.clientX, e.clientY]; };
+  const up = e => {
+    if (!start.current) return;
+    const dx = e.clientX - start.current[0], dy = e.clientY - start.current[1];
+    start.current = null;
+    if (Math.max(Math.abs(dx), Math.abs(dy)) < 30) return;   // a tap, not a swipe
+    answer(Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 0 : 2) : (dy > 0 ? 1 : 3));
+  };
+  const saveCal = () => {
+    const c = { pxPerMm: cardPx / CARD_W_MM, sig: screenSig() };
+    try { localStorage.setItem(CAL_KEY, JSON.stringify(c)); } catch (e) {}
+    setCal(c); setPhase('check');
+  };
+  const begin = () => { setS({ line: 0, right: 0, wrong: 0, best: null, done: false }); setDir(newDir(-1)); setPhase('test'); };
+  const zoomed = window.visualViewport && Math.abs(visualViewport.scale - 1) > 0.01;
+  const close = html`<button type="button" class="link vat-close" onClick=${onClose}>✕ Close</button>`;
+
+  if (phase === 'calibrate') return html`<div class="vat">${close}
+    <h3>Set up this screen (once per phone)</h3>
+    <p>Hold a <b>bank card</b> (or SA ID card / driver's licence) <b>upright</b> flat against the screen, over the blue box. Drag the slider until the box is <b>exactly</b> the card's size.</p>
+    <div class="cal-box" style=${{ width: cardPx + 'px', height: cardPx * CARD_H_MM / CARD_W_MM + 'px' }}></div>
+    <div class="row">
+      <button type="button" class="btn alt sm" onClick=${() => setCardPx(cardPx - 0.5)}>−</button>
+      <input type="range" min="150" max="500" step="0.5" value=${cardPx} onInput=${e => setCardPx(+e.target.value)} />
+      <button type="button" class="btn alt sm" onClick=${() => setCardPx(cardPx + 0.5)}>+</button>
+    </div>
+    <button type="button" class="btn big" onClick=${saveCal}>The box matches the card</button>
+  </div>`;
+
+  if (phase === 'check') return html`<div class="vat">${close}
+    <h3>Screen calibrated</h3>
+    <p>Optional check: with a ruler, this bar should measure <b>5.0 cm</b>.</p>
+    <div class="cal-bar" style=${{ width: 50 * cal.pxPerMm + 'px' }}></div>
+    <div class="row"><button type="button" class="btn alt" onClick=${() => setPhase('calibrate')}>Recalibrate</button>
+      <button type="button" class="btn" onClick=${() => setPhase('setup')}>Correct, continue</button></div>
+  </div>`;
+
+  if (phase === 'setup') return html`<div class="vat">${close}
+    <h3>Test the ${name} eye</h3>
+    ${zoomed && html`<div class="alert">The page is zoomed in. Pinch back to normal size first, or the letters will be the wrong size.</div>`}
+    <ol>
+      <li>Bright room, phone <b>brightness at maximum</b>.</li>
+      <li>Patient wears their <b>distance glasses</b> if they have them.</li>
+      <li>Cover the patient's <b>${other}</b> eye fully, without pressing on it.</li>
+      <li>Hold the phone at the patient's eye level, screen facing them, <b>exactly 2 metres</b> away. Measure it: about 3 adult steps is only a rough guide.</li>
+      <li>The patient points (or says) which way the <b>bars of the E</b> point: up, down, left or right. <b>Swipe on the screen</b> the same way. If they're unsure, ask them to guess.</li>
+      <li>The phone buzzes after each swipe. The test stops by itself.</li>
+    </ol>
+    <button type="button" class="btn big" onClick=${begin}>Start test</button>
+    <button type="button" class="link" onClick=${() => setPhase('calibrate')}>Recalibrate screen</button>
+  </div>`;
+
+  if (phase === 'test') {
+    const px = eHeightMm(SNELLEN[s.line], VA_DIST_MM) * cal.pxPerMm;
+    return html`<div class="vat test" onPointerDown=${down} onPointerUp=${up}>
+      <small class="vat-cap">${name} eye · line 6/${SNELLEN[s.line]} · swipe the way the patient points</small>
+      <svg viewBox="0 0 5 5" width=${px} height=${px} style=${{ transform: 'rotate(' + dir * 90 + 'deg)' }} aria-hidden="true">
+        <path d="M0 0h5v1H1v1h4v1H1v1h4v1H0z" fill="#000" />
+      </svg>
+      <button type="button" class="link vat-close" onPointerDown=${e => e.stopPropagation()} onClick=${() => setPhase('setup')}>Stop</button>
+    </div>`;
+  }
+
+  // result
+  const hand = ['CF 6m', 'CF 3m', 'CF 1m', 'HM', 'LP', 'NLP'];
+  return html`<div class="vat">${close}
+    ${s.best ? html`<h3>${name} eye: 6/${s.best}</h3>
+        <p class="muted">Smallest line read correctly (2 of 3 letters) at 2 m on a calibrated screen.</p>
+        <button type="button" class="btn big" onClick=${() => onDone('6/' + s.best, 'EyeLink screen test (tumbling E, 2 m)')}>Use 6/${s.best}</button>`
+      : html`<h3>${name} eye: could not read 6/60</h3>
+        <p>Test by hand and choose the result:</p>
+        <div class="atts">${hand.map(x => html`<button type="button" class="btn alt sm" onClick=${() => onDone(x, 'Below 6/60 on EyeLink screen test; ' + x + ' tested by hand')}>${x}</button>`)}</div>`}
+    <button type="button" class="link" onClick=${begin}>Repeat test</button>
+  </div>`;
+}
+
+function ProfileForm({ me, onDone, onCancel }) {
+  const staff = me.role !== 'referrer';
+  const [prof, setProf] = useState(!me.profession || PROFESSIONS.includes(me.profession) ? me.profession : 'Other');
+  const [busy, setBusy] = useState(false), [err, setErr] = useState('');
+  const save = async e => {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.target));
+    if (f.profession === 'Other') f.profession = f.professionOther;
+    setBusy(true); setErr('');
+    try { await api('updateProfile', f); await onDone(); } catch (x) { setErr(x.message); setBusy(false); }
+  };
+  const field = (label, name, value, attrs = {}) => html`<label class="f"><span>${label}${attrs.required ? ' *' : ''}</span><input name=${name} value=${value || ''} ...${attrs} /></label>`;
+  return html`<form class="card" onSubmit=${save}>
+    <h3>Edit my details</h3>
+    ${field('Name', 'name', me.first, { required: true })}
+    ${field('Surname', 'surname', me.surname, { required: true })}
+    ${field('Cell number', 'phone', me.phone, { type: 'tel', required: true })}
+    ${!staff && html`
+      ${field('Place of work', 'institution', me.institution, { required: true })}
+      <label class="f"><span>Profession *</span><select name="profession" required onChange=${e => setProf(e.target.value)}>
+        <option value="">Choose…</option>${PROFESSIONS.map(p => html`<option value=${p} selected=${p === prof}>${p}</option>`)}</select></label>
+      ${prof === 'Other' && field('Your profession', 'professionOther', PROFESSIONS.includes(me.profession) ? '' : me.profession, { required: true })}`}
+    ${field('HPCSA number', 'hpcsa', me.hpcsa)}
+    ${field('Degree / qualification', 'degree', me.degree)}
+    ${err && html`<div class="alert">${err}</div>`}
+    <div class="row"><button type="button" class="btn alt" onClick=${onCancel}>Cancel</button>
+      <button class="btn" disabled=${busy}>${busy ? 'Saving…' : 'Save my details'}</button></div>
+  </form>`;
+}
+
+// ---------- on call ----------
+
+function OnCall({ d, sync }) {
+  const st = d.status, me = d.me, isMe = st.oncall && st.oncall.id === me.id, cons = me.role === 'consultant';
+  const [staff, setStaff] = useState([]), [busy, setBusy] = useState(false);
+  useEffect(() => { api('listStaff').then(r => setStaff(r.staff)).catch(() => {}); }, []);
+  const act = async (action, data) => { setBusy(true); try { await api(action, data); await sync(true); } catch (e) { alert(e.message); } setBusy(false); };
+  const form = action => e => { e.preventDefault(); act(action, Object.fromEntries(new FormData(e.target))); };
+  const receivers = staff.filter(s => RECEIVERS.includes(s.role) && s.id !== me.id);
+
+  return html`<main>
+    <div class=${'card status ' + (st.online ? 'ok' : 'off')}>
+      <h2>${st.online ? 'Receiving referrals' : 'Offline: referrals blocked'}</h2>
+      <p>${st.oncall ? html`On call: <b>${st.oncall.name}</b> ${tel(st.oncall.phone)}` : 'Nobody is on call.'}</p>
+      ${st.forced && html`<p>Forced offline by ${st.forced.by} at ${fmt(st.forced.at)}: <b>${st.forced.reason}</b></p>`}
+      ${!st.inHours && html`<p class="muted">Outside on-call hours (weekdays 08:00-16:00, excluding public holidays).</p>`}
+    </div>
+
+    ${st.inHours && RECEIVERS.includes(me.role) && !st.oncall && html`<button class="btn big" disabled=${busy} onClick=${() => act('goOnCall')}>Go on call</button>`}
+
+    ${st.inHours && (isMe || cons) && html`<form class="card" onSubmit=${form('handover')}>
+      <h3>${isMe ? 'Hand over (go off call)' : 'Put someone on call'}</h3>
+      <select name="toId" required><option value="">Choose colleague…</option>${receivers.map(s => html`<option value=${s.id}>${s.name}</option>`)}</select>
+      <button class="btn" disabled=${busy}>${isMe ? 'Hand over' : 'Set on call'}</button>
+      ${isMe && html`<small class="muted">During working hours you can only go off call by handing over to someone.</small>`}
+    </form>`}
+
+    ${(isMe || cons) && (st.forced
+      ? html`<button class="btn big" disabled=${busy} onClick=${() => act('resumeOnline')}>Bring referrals back online</button>`
+      : html`<form class="card" onSubmit=${form('forceOffline')}>
+          <h3>Take referrals offline</h3>
+          <input name="reason" required placeholder="Reason (logged), e.g. in theatre with emergency" />
+          <button class="btn alt" disabled=${busy}>Force offline</button>
+        </form>`)}
+
+    <p class="muted"><small>Rostered doctors go on call automatically at 08:00 (Roster tab in the sheet). Everyone goes off call at 16:00, on weekends and on public holidays.</small></p>
+  </main>`;
+}
+
+// ---------- approvals (consultants) ----------
+
+function Approvals({ sync }) {
+  const [users, setUsers] = useState(null);
+  const load = () => api('pendingUsers').then(r => setUsers(r.users)).catch(e => alert(e.message));
+  useEffect(() => { load(); }, []);
+  const act = async (action, data) => { try { await api(action, data); load(); sync(true); } catch (e) { alert(e.message); } };
+  if (!users) return html`<main class="center muted">Loading…</main>`;
+  return html`<main><h2>Staff accounts awaiting approval</h2>
+    ${!users.length && html`<p class="muted">None.</p>`}
+    ${users.map(u => html`<form class="card" onSubmit=${e => { e.preventDefault(); act('approve', { id: u.id, role: e.target.role.value }); }}>
+      <b>${u.first} ${u.surname}</b><br /><small>${u.email} · ${tel(u.phone)}</small>
+      <label class="f"><span>Role</span><select name="role">${Object.keys(ROLES).map(k => html`<option value=${k} selected=${k === u.role}>${ROLES[k]}</option>`)}</select></label>
+      <div class="row"><button class="btn">Approve</button><button type="button" class="btn alt" onClick=${() => confirm('Reject ' + u.first + '?') && act('reject', { id: u.id })}>Reject</button></div>
+    </form>`)}
+  </main>`;
+}
+
+// ---------- me ----------
+
+function Me({ d, sync }) {
+  const u = d.me, [edit, setEdit] = useState(false);
+  if (edit) return html`<main><${ProfileForm} me=${u} onCancel=${() => setEdit(false)} onDone=${async () => { await sync(true); setEdit(false); }} /></main>`;
+  const logout = async () => { try { await api('logout'); } catch (e) {} localStorage.removeItem('token'); location.hash = ''; location.reload(); };
+  return html`<main>
+    <div class="card"><h2>${u.name}</h2>
+      <p>${u.email}<br />${u.phone}<br />${u.institution}${u.hpcsa ? html`<br />HPCSA ${u.hpcsa}` : ''}${u.degree ? html`<br />${u.degree}` : ''}</p>
+      <button class="link" onClick=${() => setEdit(true)}>Edit my details</button></div>
+    <button class="btn big" onClick=${enablePush}>🔔 Turn on notifications for this phone</button>
+    <p class="muted"><small>iPhone: open this page in Safari, tap Share, then "Add to Home Screen", and turn on notifications from the home-screen app.</small></p>
+    <button class="btn alt" onClick=${logout}>Log out</button>
+  </main>`;
+}
+
+// ---------- login / sign up / reset ----------
+
+function Auth({ onToken }) {
+  const [mode, setMode] = useState('login'), [msg, setMsg] = useState(''), [busy, setBusy] = useState(false);
+  const [staff, setStaff] = useState(false), [prof, setProf] = useState(''), [resetEmail, setResetEmail] = useState('');
+  const done = r => r.pending ? setMode('pending') : onToken(r.token);
+  const submit = fn => async e => {
+    e.preventDefault(); setMsg(''); setBusy(true);
+    try { await fn(Object.fromEntries(new FormData(e.target))); } catch (x) { setMsg(x.message); }
+    setBusy(false);
+  };
+  const signup = submit(async f => {
+    if (f.password !== f.password2) throw new Error('Passwords do not match');
+    if (!normPhone(f.phone)) throw new Error('Enter a valid cell number, e.g. 082 123 4567');
+    if (!staff && f.profession === 'Other') f.profession = f.professionOther;
+    done(await api('signup', staff ? { ...f, staffRole: f.staffRole } : f));
+  });
+  const field = (label, name, attrs = {}) => html`<label class="f"><span>${label}${attrs.required ? ' *' : ''}</span><input name=${name} ...${attrs} /></label>`;
+
+  return html`<div class="auth">
+    <img src="icon.svg" class="logo" alt="" />
+    <h1>EyeLink <span>GSH</span></h1>
+    <p class="muted">Referrals to Groote Schuur Hospital Ophthalmology</p>
+    ${mode === 'pending' ? html`<div class="card"><b>Account awaiting approval</b><p>A GSH Ophthalmology consultant needs to approve your staff account. You'll get an email when it's approved.</p>
+        <button class="link" onClick=${() => setMode('login')}>Back to log in</button></div>`
+    : mode === 'login' ? html`<form class="card" onSubmit=${submit(async f => done(await api('login', f)))}>
+        ${field('Email', 'email', { type: 'email', required: true, autocomplete: 'username' })}
+        ${field('Password', 'password', { type: 'password', required: true, autocomplete: 'current-password' })}
+        <button class="btn big" disabled=${busy}>Log in</button>
+        <div class="row"><button type="button" class="link" onClick=${() => setMode('signup')}>Create account</button>
+          <button type="button" class="link" onClick=${() => setMode('reset')}>Forgot password?</button></div>
+      </form>`
+    : mode === 'signup' ? html`<form class="card" onSubmit=${signup}>
+        <div class="seg"><button type="button" class=${!staff ? 'on' : ''} onClick=${() => setStaff(false)}>I refer patients</button>
+          <button type="button" class=${staff ? 'on' : ''} onClick=${() => setStaff(true)}>GSH Ophthalmology staff</button></div>
+        ${field('Name', 'name', { required: true })}
+        ${field('Surname', 'surname', { required: true })}
+        ${field('Cell number', 'phone', { type: 'tel', required: true, placeholder: '082 123 4567' })}
+        ${field('Email', 'email', { type: 'email', required: true, autocomplete: 'username' })}
+        ${staff ? html`<label class="f"><span>Role *</span><select name="staffRole" required><option value="">Choose…</option>
+            ${Object.keys(ROLES).map(k => html`<option value=${k}>${ROLES[k]}</option>`)}</select><small>A consultant approves staff accounts.</small></label>`
+          : html`${field('Institution / place of work', 'institution', { required: true })}
+            <label class="f"><span>Profession *</span><select name="profession" required onChange=${e => setProf(e.target.value)}>
+              <option value="">Choose…</option>${PROFESSIONS.map(p => html`<option value=${p} selected=${p === prof}>${p}</option>`)}</select></label>
+            ${prof === 'Other' && field('Your profession', 'professionOther', { required: true })}
+            ${field('HPCSA number', 'hpcsa')}
+            ${field('Degree / qualification', 'degree')}`}
+        ${field('Password', 'password', { type: 'password', required: true, minlength: 8, autocomplete: 'new-password' })}
+        ${field('Confirm password', 'password2', { type: 'password', required: true, minlength: 8, autocomplete: 'new-password' })}
+        <button class="btn big" disabled=${busy}>Create account</button>
+        <button type="button" class="link" onClick=${() => setMode('login')}>I already have an account</button>
+      </form>`
+    : html`<form class="card" onSubmit=${submit(async f => {
+          if (!resetEmail) { await api('requestReset', f); setResetEmail(f.email); setMsg('If that email has an account, a 6-digit code is on its way.'); }
+          else done(await api('resetPassword', { ...f, email: resetEmail }));
+        })}>
+        ${!resetEmail ? field('Email', 'email', { type: 'email', required: true })
+          : html`${field('6-digit code from your email', 'code', { inputmode: 'numeric', required: true, maxlength: 6 })}
+            ${field('New password', 'password', { type: 'password', required: true, minlength: 8, autocomplete: 'new-password' })}`}
+        <button class="btn big" disabled=${busy}>${resetEmail ? 'Set new password' : 'Email me a code'}</button>
+        <button type="button" class="link" onClick=${() => { setMode('login'); setResetEmail(''); }}>Back to log in</button>
+      </form>`}
+    ${msg && html`<div class="alert">${msg}</div>`}
+  </div>`;
+}
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+render(html`<${App} />`, document.getElementById('app'));

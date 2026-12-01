@@ -1,0 +1,58 @@
+<!doctype html>
+<!-- Click-through demo: the real app + real Code.js on fake in-memory Google services. Open via a local server:
+     /test/mock.html?as=reg | owner | optom   (data resets on reload; clock pinned to a weekday 10:00) -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>EyeLink GSH (mock)</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+  <div id="app"></div>
+  <script src="../config.js"></script>
+  <script src="fake-gas.js"></script>
+  <script src="../backend/shared.js"></script>
+  <script src="../backend/Code.js"></script>
+  <script>
+    // pin the clock to Tue 1 Dec 2026, 10:00 + however long the page has been open
+    const RealDate = Date, start = RealDate.now(), offset = RealDate.parse('2026-12-01T10:00:00+02:00') - start;
+    window.Date = class extends RealDate { constructor(...a) { a.length ? super(...a) : super(RealDate.now() + offset); } static now() { return RealDate.now() + offset; } };
+    const bytes = s => Array.from(s, c => c.charCodeAt(0) & 255);
+    const fakeSha = s => { const out = []; let h = 2166136261; for (let i = 0; i < 32; i++) { for (const c of s + i) h = Math.imul(h ^ c.charCodeAt(0), 16777619); out.push(h & 255); } return out; };
+    Object.assign(window, makeGAS({
+      sha256: fakeSha,
+      b64enc: x => btoa(typeof x === 'string' ? x : String.fromCharCode(...x.map(b => b & 255))),
+      b64dec: s => bytes(atob(s))
+    }));
+    const call = (action, data) => { const r = JSON.parse(doPost({ postData: { contents: JSON.stringify({ action, ...data }) } }).body); if (r.error) throw new Error(action + ': ' + r.error); return r; };
+    const realFetch = window.fetch;
+    window.fetch = async (url, o) => url === CONFIG.API_URL ? { json: async () => JSON.parse(doPost({ postData: { contents: o.body } }).body) } : realFetch(url, o);
+
+    // seed
+    PropertiesService.getScriptProperties().setProperty('OWNER_EMAIL', 'owner@example.com');
+    setup();
+    const T = {};
+    T.owner = call('signup', { name: 'Casper', surname: 'Germishuys', email: 'owner@example.com', phone: '0820000001', password: 'password1' }).token;
+    T.optom = call('signup', { name: 'Olive', surname: 'Optom', email: 'optom@example.com', phone: '0820000002', password: 'password1', institution: 'Obs Optometrists', profession: 'Optometrist' }).token;
+    call('signup', { name: 'Reg', surname: 'Istrar', email: 'reg@example.com', phone: '0820000003', password: 'password1', staffRole: 'registrar' });
+    call('signup', { name: 'Tess', surname: 'Tech', email: 'tech@example.com', phone: '0820000004', password: 'password1', staffRole: 'tech' });
+    const regId = call('pendingUsers', { token: T.owner }).users.find(u => u.role === 'registrar').id;
+    call('approve', { token: T.owner, id: regId, role: 'registrar' });
+    T.reg = call('login', { email: 'reg@example.com', password: 'password1' }).token;
+    call('goOnCall', { token: T.reg });
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==';
+    const ids = ['8001015009087', '9202204720082', '7506150800083', '6603035014084'];
+    [['green', 'Pterygium L eye'], ['yellow', 'Corneal ulcer R'], ['red', 'Open globe R eye after assault'], ['orange', 'Acute angle closure, IOP 52']].forEach(([triage, reason], i) => {
+      const file = call('uploadFile', { token: T.optom, name: 'photo.png', mime: 'image/png', data: png }).file;
+      let idNumber = ids[i].slice(0, 12); for (let c = 0; c < 10; c++) if (validSAID(idNumber + c)) { idNumber += c; break; }
+      call('saveDraft', { token: T.optom, data: {} });
+      call('submitReferral', { token: T.optom, data: { referrerConfirmed: true, triage, reason, patientPhone: '0825550000', vaRight: '6/9', vaLeft: '6/60', clinicalSummary: 'Seen today.', questions: 'Please assess.', eyeR: [file], eyeL: [file], patientName: ['Sam', 'Lee', 'Ayesha', 'Thabo'][i], patientSurname: 'Patient' + (i + 1),
+        idNumber, folderNumber: 'NEW', address: (i + 1) + ' Main Rd', suburb: 'Observatory', occupation: 'Teacher', vaRight: '6/9', vaLeft: '6/60', files: [] } });
+    });
+    const as = new URLSearchParams(location.search).get('as') || 'reg';
+    localStorage.setItem('token', T[as]);
+  </script>
+  <script type="module" src="../app.js"></script>
+</body>
+</html>

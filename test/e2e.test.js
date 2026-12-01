@@ -1,0 +1,193 @@
+// Runs the real backend (Code.js) against fake Google services through a full day of referrals.
+// Run: node test/e2e.test.js
+process.env.TZ = 'Africa/Johannesburg';
+const fs = require('fs'), vm = require('vm'), assert = require('assert'), path = require('path'), crypto = require('crypto');
+const makeGAS = require('./fake-gas');
+
+const clock = { now: Date.parse('2026-12-01T09:00:00') };   // a Tuesday
+class FakeDate extends Date {
+  constructor(...a) { a.length ? super(...a) : super(clock.now); }
+  static now() { return clock.now; }
+}
+const gas = makeGAS({
+  sha256: s => [...crypto.createHash('sha256').update(s).digest()],
+  b64enc: x => Buffer.from(typeof x === 'string' ? x : x.map(b => b & 255)).toString('base64'),
+  b64dec: s => [...Buffer.from(s, 'base64')],
+  uuid: () => crypto.randomUUID()
+});
+const ctx = { ...gas, console: { ...console, error() {} }, Date: FakeDate, JSON, Math };
+vm.createContext(ctx);
+for (const f of ['backend/shared.js', 'backend/Code.js']) vm.runInContext(fs.readFileSync(path.join(__dirname, '..', f), 'utf8'), ctx);
+
+const call = (action, data = {}) => {
+  const out = JSON.parse(ctx.doPost({ postData: { contents: JSON.stringify({ action, ...data }) } }).body);
+  return out;
+};
+const ok = (action, data) => { const r = call(action, data); assert(!r.error, action + ': ' + r.error); return r; };
+const fails = (action, data, re) => { const r = call(action, data); assert(r.error && re.test(r.error), action + ' should fail ' + re + ' got ' + JSON.stringify(r)); };
+const at = s => { clock.now = Date.parse(s); ctx.cache_().remove('status'); };
+const rows = n => ctx.read_(n);
+const statusNow = () => ok('sync', { token: owner }).status;
+
+gas.PropertiesService.getScriptProperties().setProperty('OWNER_EMAIL', 'owner@example.com');
+ctx.setup();
+
+// --- accounts ---
+const owner = ok('signup', { name: 'Casper', surname: 'G', email: 'Owner@Example.com', phone: '082 000 0001', password: 'password1' }).token;
+const opt = ok('signup', { name: 'Olive', surname: 'Optom', email: 'optom@example.com', phone: '0820000002', password: 'password2', institution: 'Spec Savers Obs', profession: 'Optometrist', hpcsa: 'OP123' }).token;
+fails('signup', { name: 'X', surname: 'Y', email: 'optom@example.com', phone: '0820000003', password: 'password2', institution: 'a', profession: 'b' }, /already exists/);
+assert(ok('signup', { name: 'Reg', surname: 'Istrar', email: 'reg@example.com', phone: '0820000004', password: 'password3', staffRole: 'registrar' }).pending);
+assert(ok('signup', { name: 'Mo', surname: 'Officer', email: 'mo@example.com', phone: '0820000005', password: 'password4', staffRole: 'mo' }).pending);
+assert(ok('login', { email: 'reg@example.com', password: 'password3' }).pending, 'pending cannot log in');
+fails('pendingUsers', { token: opt }, /Consultants only/);
+const pend = ok('pendingUsers', { token: owner }).users;
+assert.strictEqual(pend.length, 2);
+pend.forEach(u => ok('approve', { token: owner, id: u.id, role: u.role }));
+const reg = ok('login', { email: 'reg@example.com', password: 'password3' }).token;
+const mo = ok('login', { email: 'mo@example.com', password: 'password4' }).token;
+fails('login', { email: 'reg@example.com', password: 'nope' }, /Wrong email/);
+assert.strictEqual(rows('Users')[0].role, 'consultant', 'owner email becomes consultant');
+assert.strictEqual(rows('Users')[0].phone, '+27820000001', 'phone kept as text');
+
+// --- offline: nobody on call ---
+let st = statusNow();
+assert(!st.online && st.inHours && /021 404 9111/.test(st.message));
+fails('saveDraft', { token: opt, data: { patientName: 'A' } }, /not receiving/);
+fails('submitReferral', { token: opt, data: {} }, /Confirm that your details/);
+fails('submitReferral', { token: opt, data: { referrerConfirmed: true } }, /Missing/);
+
+// --- on call ---
+fails('goOnCall', { token: opt }, /cannot go on call/);
+ok('goOnCall', { token: reg });
+st = statusNow();
+assert(st.online && /Registrar/.test(st.oncall.name));
+fails('goOnCall', { token: mo }, /hand over/);
+
+// --- referral ---
+const ID = (() => { for (let c = 0; c < 10; c++) if (ctx.validSAID('000906103808' + c)) return '000906103808' + c; })();
+ok('saveDraft', { token: opt, data: { patientName: 'Pat' } });
+const file = ok('uploadFile', { token: opt, name: 'fundus.jpg', mime: 'image/jpeg', data: Buffer.from('img').toString('base64') }).file;
+fails('uploadFile', { token: opt, name: 'x.exe', mime: 'application/x-msdownload', data: 'AA==' }, /Only photos/);
+const file2 = ok('uploadFile', { token: opt, name: 'left.jpg', mime: 'image/jpeg', data: Buffer.from('img2').toString('base64') }).file;
+const base = { referrerConfirmed: true, triage: 'red', patientName: '=HYPERLINK("x")', patientSurname: 'Patient', idNumber: ID, folderNumber: 'NEW', patientPhone: '082 555 0000',
+  address: '1 Main Rd', suburb: 'Observatory', facility: 'Groote Schuur Hospital', occupation: 'Welder', reason: 'Suspected open globe injury',
+  vaRight: '6/9', vaLeft: 'Cannot assess', vaLeftNote: 'Eye padded', clinicalSummary: 'Hit by stone', questions: 'Please assess for open globe', eyeR: [file], eyeL: [file2], files: [] };
+fails('submitReferral', { token: opt, data: { ...base, vaLeftNote: '' } }, /cannot be assessed/);
+fails('submitReferral', { token: opt, data: { ...base, vaRight: '6/10' } }, /visual acuity for the right/);
+fails('submitReferral', { token: opt, data: { ...base, eyeL: [] } }, /photo of each eye/);
+fails('submitReferral', { token: opt, data: { ...base, questions: '' } }, /Missing: questions/);
+fails('submitReferral', { token: opt, data: { ...base, patientPhone: '12' } }, /patient cell/);
+fails('submitReferral', { token: opt, data: { ...base, idNumber: '', noIdReason: 'Lost', foreigner: 'Yes' } }, /document number/);
+fails('submitReferral', { token: opt, data: { ...base, idNumber: '1234567890123' } }, /not valid/);
+fails('submitReferral', { token: opt, data: { ...base, referrerConfirmed: false } }, /Confirm that your details/);
+fails('submitReferral', { token: reg, data: base }, /staff cannot send/);
+fails('updateProfile', { token: opt, name: 'Olive', surname: 'Optom', phone: 'x', institution: 'a', profession: 'b' }, /valid cell/);
+assert.strictEqual(ok('updateProfile', { token: opt, name: 'Olive', surname: 'Optom', phone: '083 111 2222', institution: 'Obs Eye Care', profession: 'Optometrist' }).me.institution, 'Obs Eye Care');
+const refId = ok('submitReferral', { token: opt, data: base }).id;
+let ref = rows('Referrals')[0];
+assert.strictEqual(ref.idNumber, ID, 'ID number keeps leading zeros');
+assert.strictEqual(ref.patientName, '=HYPERLINK("x")', 'formula stored as plain text');
+assert.strictEqual(ref.facility, 'Groote Schuur Hospital', 'referral path saved');
+assert.strictEqual(ref.vaRight, '6/9', 'VA stored as text, not turned into a date');
+assert.deepStrictEqual(JSON.parse(ref.files).map(f => f.eye), ['R', 'L'], 'eye photos tagged');
+assert(!('oncall' in ok('status').status), 'public status hides on-call name and cell');
+assert(gas.sheets.Referrals.rows[1][ctx.DATA_COLS].cellImage, 'thumbnail in cell');
+assert.strictEqual(rows('Drafts').length, 0, 'draft cleared');
+
+// registrar (on call) sees it on top; auto-reply is in the thread
+let s = ok('sync', { token: reg });
+assert.strictEqual(s.refs[0].id, refId);
+assert(s.refs[0].unread);
+let t = ok('open', { token: reg, id: refId });
+assert(t.can.message && t.can.outcome && !t.can.intervene);
+assert.strictEqual(t.msgs[0].kind, 'system');
+
+// referrer messages; ticks go sent/delivered -> read once the registrar opens it
+clock.now += 1000;
+t = ok('sendMessage', { token: opt, id: refId, text: 'Patient is waiting' });
+assert.strictEqual(t.msgs.at(-1).tick, 'sent');
+clock.now += 1000;
+ok('sync', { token: reg });
+assert.strictEqual(ok('open', { token: opt, id: refId }).msgs.at(-1).tick, 'delivered', 'registrar app synced');
+clock.now += 1000;
+ok('open', { token: reg, id: refId });
+t = ok('open', { token: opt, id: refId });
+assert.strictEqual(t.msgs.at(-1).tick, 'read');
+
+// MO not involved: can view, can't message, and the participants see a "viewed" note (referrer doesn't)
+t = ok('open', { token: mo, id: refId });
+assert(!t.can.message && !t.can.outcome);
+fails('sendMessage', { token: mo, id: refId, text: 'hi' }, /involved/);
+assert(ok('open', { token: reg, id: refId }).msgs.some(m => m.kind === 'staff' && /Officer/.test(m.text)));
+assert(!ok('open', { token: opt, id: refId }).msgs.some(m => m.kind === 'staff'));
+
+// red unanswered for 15 min -> escalation
+at('2026-12-01T09:16:00');
+ctx.tick();
+assert(rows('Referrals')[0].escalatedAt, 'red escalated after 15 min');
+
+// consultant reads silently, then intervenes
+const before = ctx.msgs_(refId).length;
+t = ok('open', { token: owner, id: refId });
+assert(t.can.intervene && ctx.msgs_(refId).length === before, 'consultant view is anonymous');
+ok('sendMessage', { token: owner, id: refId, text: 'Please see now' });
+assert.strictEqual(ctx.msgs_(refId).at(-1).kind, 'intervention');
+assert(rows('Referrals')[0].firstResponseAt, 'response time recorded');
+
+// accept with appointment
+fails('accept', { token: mo, id: refId, apptDate: '2026-12-02', clinic: 'Casualty' }, /Not allowed/);
+ok('accept', { token: reg, id: refId, apptDate: '2026-12-02', clinic: 'Eye casualty' });
+ref = rows('Referrals')[0];
+assert.strictEqual(ref.status, 'accepted');
+assert(/ACCEPTED/.test(ok('open', { token: opt, id: refId }).msgs.at(-1).text));
+assert.strictEqual(ok('search', { token: mo, q: 'patient' }).refs.length, 1);
+assert.strictEqual(ok('search', { token: opt, q: 'patient' }).refs.length, 1);
+
+// handover + force offline
+const staff = ok('listStaff', { token: reg }).staff;
+const moId = staff.find(x => x.role === 'mo').id;
+fails('handover', { token: opt, toId: moId }, /Not allowed|Only the person/);
+ok('handover', { token: reg, toId: moId });
+assert(/Officer/.test(statusNow().oncall.name));
+fails('forceOffline', { token: reg, reason: 'x' }, /Only the person/);
+ok('forceOffline', { token: mo, reason: 'Theatre emergency' });
+st = statusNow();
+assert(!st.online && /Theatre emergency/.test(st.message));
+ok('resumeOnline', { token: owner });
+assert(statusNow().online);
+assert(rows('Log').some(l => l.action === 'force offline' && l.reason === 'Theatre emergency'), 'logged');
+
+// draft started 15:55 may still be sent after 16:00 (within 24 h), not after
+at('2026-12-01T15:55:00');
+ok('saveDraft', { token: opt, data: { patientName: 'Late' } });
+at('2026-12-01T16:05:00');
+ctx.tick();
+st = statusNow();
+assert(!st.online && !st.oncall, 'auto off at 16:00');
+const late = { ...base, triage: 'green', patientName: 'Late', reason: 'Cataract', files: [] };
+assert(ok('submitReferral', { token: opt, data: late }).id, 'within 24h of draft start');
+at('2026-12-01T17:00:00');
+fails('saveDraft', { token: opt, data: { patientName: 'New' } }, /not receiving/);
+
+// roster puts the registrar on call next weekday morning; weekend stays offline
+gas.sheets.Roster.appendRow(['2026-12-02', 'reg@example.com']);
+at('2026-12-02T08:02:00');
+ctx.tick();
+assert(/Registrar/.test(statusNow().oncall.name), 'rostered on call at 08:00');
+at('2026-12-05T10:00:00');
+assert(!statusNow().online, 'Saturday offline');
+
+// password reset by emailed code
+ok('requestReset', { email: 'optom@example.com' });
+const code = gas.outbox.at(-1).body.match(/\d{6}/)[0];
+fails('resetPassword', { email: 'optom@example.com', code: '000000', password: 'newpass12' }, /Wrong code/);
+assert(ok('resetPassword', { email: 'optom@example.com', code, password: 'newpass12' }).token);
+assert(ok('login', { email: 'optom@example.com', password: 'newpass12' }).token);
+
+// sync fast path when nothing changed
+s = ok('sync', { token: reg });
+assert(ok('sync', { token: reg, v: s.v }).same);
+ok('logout', { token: reg });
+fails('sync', { token: reg }, /AUTH/);
+
+console.log('e2e passed');

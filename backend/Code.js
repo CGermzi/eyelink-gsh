@@ -1,0 +1,814 @@
+// EyeLink GSH — Apps Script backend. The bound Google Sheet IS the database; files live in a private Drive folder.
+// Every request is a POST {action, token, ...} from the web app; see PUBLIC / AUTHED below.
+
+var TABS = {
+  Users: ['id', 'created', 'email', 'salt', 'hash', 'name', 'surname', 'role', 'status', 'phone', 'institution', 'profession', 'hpcsa', 'degree', 'pushTokens', 'approvedBy'],
+  Referrals: ['id', 'created', 'updated', 'triage', 'status', 'referrerId', 'referrer', 'referrerInstitution', 'referrerPhone',
+    'patientName', 'patientSurname', 'idNumber', 'noIdReason', 'foreigner', 'docNumber', 'folderNumber', 'address', 'suburb', 'facility', 'occupation', 'patientPhone',
+    'reason', 'vaRight', 'vaRightNote', 'vaLeft', 'vaLeftNote', 'clinicalSummary', 'questions', 'assigneeId', 'assignee', 'acceptedAt', 'apptDate', 'clinic', 'advice', 'firstResponseAt', 'escalatedAt',
+    'lastMsgAt', 'lastMsg', 'files', 'img1', 'img2', 'img3', 'img4'],
+  Messages: ['id', 'referralId', 'ts', 'senderId', 'sender', 'kind', 'text', 'files'],   // kind: msg | intervention | system | staff (staff = hidden from referrer)
+  Reads: ['referralId', 'userId', 'readAt'],
+  Sessions: ['tokenHash', 'userId', 'expires'],
+  Drafts: ['userId', 'startedAt', 'updated', 'json'],
+  Log: ['ts', 'action', 'byId', 'by', 'target', 'reason'],
+  Roster: ['date', 'email'],
+  Settings: ['key', 'value']
+};
+var DATA_COLS = TABS.Referrals.indexOf('img1');   // referral columns before the in-cell images
+var RED_MS = 15 * 60 * 1000;
+var DEFAULT_SETTINGS = {
+  offline_message: 'GSH Ophthalmology is not receiving referrals right now (weekdays 08:00-16:00 only). For RED ophthalmic emergencies, phone the ophthalmology registrar on call via the GSH switchboard: 021 404 9111.',
+  auto_reply: 'Thank you for your referral to GSH Ophthalmology. We handle high volumes while running a clinical service, so please bear with us.',
+  app_url: '',
+  extra_holidays: ''   // comma-separated yyyy-MM-dd, e.g. election days
+};
+
+// ---------- HTTP ----------
+
+function doGet() { return ContentService.createTextOutput('EyeLink GSH API'); }
+
+function doPost(e) {
+  var out;
+  try {
+    var r = JSON.parse(e.postData.contents);
+    if (PUBLIC[r.action]) out = PUBLIC[r.action](r);
+    else if (AUTHED[r.action]) out = AUTHED[r.action](r, auth_(r.token));
+    else throw new Error('Unknown action');
+  } catch (err) {
+    console.error(err && err.stack || err);
+    out = { error: err.message };
+  }
+  return ContentService.createTextOutput(JSON.stringify(out || {})).setMimeType(ContentService.MimeType.JSON);
+}
+
+var PUBLIC = {
+  status: function () { var s = status_(); return { status: { online: s.online, inHours: s.inHours, message: s.message } }; },   // no names/phones before login
+
+  signup: function (r) {
+    var email = normEmail_(r.email), phone = normPhone(r.phone), staff = !!r.staffRole;
+    var owner = !!email && email === normEmail_(prop_('OWNER_EMAIL'));
+    need_(r, ['name', 'surname', 'password'].concat(staff || owner ? [] : ['institution', 'profession']));
+    if (!email) throw new Error('Enter a valid email address');
+    if (!phone) throw new Error('Enter a valid cell number');
+    if (String(r.password).length < 8) throw new Error('Password must be at least 8 characters');
+    if (staff && !ROLES[r.staffRole]) throw new Error('Pick your role');
+    var salt = Utilities.getUuid();
+    var u = {
+      id: 'U' + Utilities.getUuid().slice(0, 8), created: new Date(), email: email, salt: salt, hash: pwHash_(r.password, salt),
+      name: clean_(r.name), surname: clean_(r.surname),
+      role: owner ? 'consultant' : staff ? r.staffRole : 'referrer',
+      status: owner || !staff ? 'active' : 'pending',
+      phone: phone,
+      institution: owner || staff ? 'GSH Ophthalmology' : clean_(r.institution),
+      profession: owner || staff ? '' : clean_(r.profession),
+      hpcsa: clean_(r.hpcsa), degree: clean_(r.degree), pushTokens: '[]'
+    };
+    return locked_(function () {
+      if (find_('Users', 'email', email)) throw new Error('An account with this email already exists. Log in or reset your password.');
+      append_('Users', u);
+      if (u.status === 'pending') {
+        log_('signup', u, null, ROLES[u.role]);
+        push_(consultants_(), 'Account approval needed', displayName(u) + ' asked for a staff account', '');
+        bump_();
+        return { pending: true };
+      }
+      return session_(u);
+    });
+  },
+
+  login: function (r) {
+    var email = normEmail_(r.email), c = cache_(), k = 'fail:' + email, fails = +(c.get(k) || 0);
+    if (fails >= 10) throw new Error('Too many attempts. Wait 15 minutes or reset your password.');
+    var u = email && find_('Users', 'email', email);
+    if (!u || pwHash_(String(r.password || ''), u.salt) !== u.hash) {
+      c.put(k, String(fails + 1), 900);
+      throw new Error('Wrong email or password');
+    }
+    if (u.status === 'pending') return { pending: true };
+    if (u.status !== 'active') throw new Error('This account is not active. Contact GSH Ophthalmology.');
+    return session_(u);
+  },
+
+  requestReset: function (r) {
+    var email = normEmail_(r.email), c = cache_(), k = 'otpsent:' + email, n = +(c.get(k) || 0);
+    if (!email || n >= 3) return { ok: true };            // same answer either way: don't reveal who has accounts
+    c.put(k, String(n + 1), 900);
+    if (!find_('Users', 'email', email)) return { ok: true };
+    var code = String(parseInt(Utilities.getUuid().replace(/-/g, '').slice(0, 12), 16) % 1000000).padStart(6, '0');
+    c.put('otp:' + email, sha_(code), 900);
+    c.remove('otptry:' + email);
+    MailApp.sendEmail(email, 'EyeLink GSH password reset code', 'Your EyeLink GSH reset code is ' + code + '\n\nIt expires in 15 minutes. If you did not ask for this, ignore this email.');
+    return { ok: true };
+  },
+
+  resetPassword: function (r) {
+    var email = normEmail_(r.email), c = cache_(), tk = 'otptry:' + email, tries = +(c.get(tk) || 0);
+    var want = c.get('otp:' + email);
+    if (!want || tries >= 5) throw new Error('Code expired. Request a new one.');
+    if (sha_(String(r.code || '').trim()) !== want) { c.put(tk, String(tries + 1), 900); throw new Error('Wrong code'); }
+    if (String(r.password || '').length < 8) throw new Error('Password must be at least 8 characters');
+    var u = find_('Users', 'email', email);
+    var salt = Utilities.getUuid();
+    set_('Users', u._row, { salt: salt, hash: pwHash_(r.password, salt) });
+    c.remove('otp:' + email); c.remove('fail:' + email);
+    if (u.status === 'pending') return { pending: true };
+    return session_(u);
+  }
+};
+
+var AUTHED = {
+  sync: function (r, u) {
+    var c = cache_(), v = c.get('v');
+    if (!v) { v = String(Date.now()); c.put('v', v, 21600); }
+    var st = status_();
+    if (r.v === v) return { same: true, v: v, status: st };
+    var refs = read_('Referrals', DATA_COLS), reads = myReads_(u.id), cutoff = Date.now() - 60 * 864e5;
+    // ponytail: staff list = open + last 60 days, older via search(); move to per-year sheets if this gets slow
+    var mine = refs.filter(function (x) {
+      return u.role === 'referrer' ? x.referrerId === u.id : x.status === 'sent' || x.created > cutoff;
+    });
+    var out = { v: v, status: st, me: pub_(u), refs: mine.map(function (x) { return summary_(x, reads[x.id]); }) };
+    if (u.role === 'consultant') out.pending = read_('Users').filter(function (x) { return x.status === 'pending'; }).length;
+    if (r.openId) out.thread = thread_(r.openId, u, false);
+    return out;
+  },
+
+  open: function (r, u) { return thread_(r.id, u, true); },
+
+  search: function (r, u) {
+    var q = String(r.q || '').toLowerCase().trim();
+    if (q.length < 2) return { refs: [] };
+    var reads = myReads_(u.id);
+    var hits = read_('Referrals', DATA_COLS).filter(function (x) {
+      if (!canView_(u, x)) return false;
+      return [x.id, x.patientName + ' ' + x.patientSurname, x.idNumber, x.folderNumber, x.docNumber, x.referrer, x.referrerInstitution, x.reason]
+        .join(' ').toLowerCase().indexOf(q) >= 0;
+    }).slice(-50);
+    return { refs: hits.map(function (x) { return summary_(x, reads[x.id]); }) };
+  },
+
+  logout: function (r) {
+    var th = sha_(r.token), s = find_('Sessions', 'tokenHash', th);
+    cache_().remove('s:' + th);
+    if (s) locked_(function () { sh_('Sessions').deleteRow(s._row); });
+    return { ok: true };
+  },
+
+  updateProfile: function (r, u) {
+    var phone = normPhone(r.phone), staff = u.role !== 'referrer';
+    need_(r, ['name', 'surname'].concat(staff ? [] : ['institution', 'profession']));
+    if (!phone) throw new Error('Enter a valid cell number');
+    var patch = { name: clean_(r.name), surname: clean_(r.surname), phone: phone, hpcsa: clean_(r.hpcsa), degree: clean_(r.degree) };
+    if (!staff) { patch.institution = clean_(r.institution); patch.profession = clean_(r.profession); }   // staff institution/role are set by approval
+    set_('Users', u._row, patch);
+    cache_().remove('u:' + u.id);
+    statusChanged_();   // on-call name/phone may have changed
+    return { me: pub_(user_(u.id)) };
+  },
+
+  registerPush: function (r, u) {
+    var tokens = JSON.parse(u.pushTokens || '[]').filter(function (t) { return t !== r.pushToken; });
+    tokens.push(String(r.pushToken));
+    set_('Users', u._row, { pushTokens: JSON.stringify(tokens.slice(-5)) });
+    cache_().remove('u:' + u.id);
+    return { ok: true };
+  },
+
+  // ----- files -----
+  uploadFile: function (r, u) {
+    var mime = String(r.mime || '');
+    if (!/^(image\/|video\/|application\/pdf$)/.test(mime)) throw new Error('Only photos, videos and PDFs can be attached');
+    var bytes = Utilities.base64Decode(r.data);
+    if (bytes.length > 25 * 1024 * 1024) throw new Error('File too large (max 25 MB)');
+    var f = folder_().createFile(Utilities.newBlob(bytes, mime, clean_(r.name) || 'file'));
+    f.setDescription(JSON.stringify({ by: u.id, refs: [] }));
+    return { file: { id: f.getId(), name: f.getName(), mime: mime } };
+  },
+
+  getFile: function (r, u) {
+    var f = DriveApp.getFileById(r.id), meta = JSON.parse(f.getDescription() || '{}');
+    var ok = meta.by === u.id || u.role !== 'referrer' || (meta.refs || []).some(function (id) {
+      var ref = find_('Referrals', 'id', id); return ref && canView_(u, ref);
+    });
+    if (!ok) throw new Error('Not allowed');
+    var b = f.getBlob();
+    return { mime: b.getContentType(), name: f.getName(), data: Utilities.base64Encode(b.getBytes()) };
+  },
+
+  // ----- drafts (a started referral may be finished within 24 h even if the service goes offline) -----
+  getDraft: function (r, u) {
+    var d = find_('Drafts', 'userId', u.id);
+    return d ? { data: JSON.parse(d.json), startedAt: d.startedAt } : {};
+  },
+
+  saveDraft: function (r, u) {
+    var json = JSON.stringify(r.data || {});
+    if (json.length > 45000) throw new Error('Draft too large');
+    return locked_(function () {
+      var d = find_('Drafts', 'userId', u.id);
+      if (d) { set_('Drafts', d._row, { json: json, updated: new Date() }); return { startedAt: d.startedAt }; }
+      if (!status_().online) throw new Error(status_().message);
+      append_('Drafts', { userId: u.id, startedAt: new Date(), updated: new Date(), json: json });
+      return { startedAt: Date.now() };
+    });
+  },
+
+  discardDraft: function (r, u) { deleteDraft_(u.id); return { ok: true }; },
+
+  // ----- referrals -----
+  submitReferral: function (r, u) {
+    if (u.role !== 'referrer') throw new Error('GSH Ophthalmology staff cannot send referrals in EyeLink');
+    var d = r.data || {};
+    if (!d.referrerConfirmed) throw new Error('Confirm that your details are correct');
+    need_(d, ['triage', 'patientName', 'patientSurname', 'folderNumber', 'patientPhone', 'address', 'suburb', 'occupation', 'reason', 'clinicalSummary', 'questions']);
+    if (TRIAGE.indexOf(d.triage) < 0) throw new Error('Choose a triage colour');
+    if (!normPhone(d.patientPhone)) throw new Error('Enter a valid patient cell number');
+    if (d.idNumber) { if (!validSAID(d.idNumber)) throw new Error('That SA ID number is not valid. Check the digits.'); }
+    else if (!d.noIdReason || ['Yes', 'No'].indexOf(d.foreigner) < 0) throw new Error('No ID number: give the reason and say whether the patient is a foreign national');
+    else if (d.foreigner === 'Yes' && !String(d.docNumber || '').trim()) throw new Error('Enter the passport / permit / asylum document number');
+    [['vaRight', 'right'], ['vaLeft', 'left']].forEach(function (e) {
+      if (VA_OPTIONS.indexOf(d[e[0]]) < 0) throw new Error('Choose the visual acuity for the ' + e[1] + ' eye');
+      if (d[e[0]] === 'Cannot assess' && !String(d[e[0] + 'Note'] || '').trim()) throw new Error('Say why the ' + e[1] + ' eye VA cannot be assessed');
+    });
+    var isImg = function (f) { return /^image\//.test(f.mime); };
+    if (!(d.eyeR || []).some(isImg) || !(d.eyeL || []).some(isImg)) throw new Error('Add a close-up photo of each eye');
+    var st = status_();
+    if (!st.online) {
+      var dr = find_('Drafts', 'userId', u.id);
+      if (!dr || Date.now() - dr.startedAt > 864e5) throw new Error(st.message);
+    }
+    var now = new Date();
+    var id = 'R' + Utilities.formatDate(now, 'Africa/Johannesburg', 'yyMMdd') + '-' + Utilities.getUuid().slice(0, 4).toUpperCase();
+    var tag = function (list, eye) { return attach_((list || []).map(function (f) { return f.id; }), id, u).map(function (f) { if (eye) f.eye = eye; return f; }); };
+    var files = tag(d.eyeR, 'R').concat(tag(d.eyeL, 'L'), tag(d.files));   // eye photos first, so they become the in-cell thumbnails
+    var row = {
+      id: id, created: now, updated: now, triage: d.triage, status: 'sent',
+      referrerId: u.id, referrer: displayName(u), referrerInstitution: u.institution, referrerPhone: u.phone,
+      patientName: clean_(d.patientName), patientSurname: clean_(d.patientSurname), idNumber: String(d.idNumber || '').replace(/\s/g, ''),
+      noIdReason: clean_(d.idNumber ? '' : d.noIdReason), foreigner: d.idNumber ? '' : d.foreigner, docNumber: clean_(d.docNumber),
+      folderNumber: clean_(d.folderNumber), address: clean_(d.address), suburb: clean_(d.suburb), facility: clean_(d.facility),   // referral path from CapeRefer, worked out in the form
+      occupation: clean_(d.occupation), patientPhone: normPhone(d.patientPhone),
+      reason: clean_(d.reason), vaRight: d.vaRight, vaRightNote: clean_(d.vaRightNote), vaLeft: d.vaLeft, vaLeftNote: clean_(d.vaLeftNote),
+      clinicalSummary: clean_(d.clinicalSummary, 5000), questions: clean_(d.questions, 3000),
+      files: JSON.stringify(files)
+    };
+    row._row = append_('Referrals', row);
+    // first 4 photos go into the row as in-cell thumbnails (Drive's own thumbnail; originals stay in the private Drive folder)
+    files.filter(function (f) { return /^image\//.test(f.mime); }).slice(0, 4).forEach(function (f, i) {
+      try {
+        var t = DriveApp.getFileById(f.id).getThumbnail();
+        if (!t) return;
+        var url = 'data:' + t.getContentType() + ';base64,' + Utilities.base64Encode(t.getBytes());
+        sh_('Referrals').getRange(row._row, DATA_COLS + 1 + i)
+          .setValue(SpreadsheetApp.newCellImage().setSourceUrl(url).setAltTextTitle(id + ' image ' + (i + 1)).build());
+      } catch (e) { console.warn('cell image failed', e); }
+    });
+    deleteDraft_(u.id);
+    var auto = setting_('auto_reply');
+    if (auto) addMsg_(row, null, 'system', auto);
+    markRead_(id, u.id);
+    if (st.oncall) push_([st.oncall.id], TRIAGE_INFO[d.triage].label + ' referral', row.reason, id, d.triage === 'red');
+    bump_();
+    return { id: id };
+  },
+
+  sendMessage: function (r, u) {
+    var t = thread_(r.id, u, false);
+    if (!t.can.message) throw new Error('You can only message on referrals you are involved in');
+    var text = clean_(r.text, 5000), files = attach_(r.fileIds || [], r.id, u);
+    if (!text && !files.length) throw new Error('Empty message');
+    var ref = find_('Referrals', 'id', r.id);
+    addMsg_(ref, u, t.can.intervene ? 'intervention' : 'msg', text, files);
+    markRead_(r.id, u.id);
+    bump_();
+    return thread_(r.id, u, false);
+  },
+
+  accept: function (r, u) {
+    var t = thread_(r.id, u, false);
+    if (!t.can.outcome) throw new Error('Not allowed');
+    need_(r, ['apptDate', 'clinic']);
+    var ref = find_('Referrals', 'id', r.id), when = new Date(r.apptDate + 'T00:00:00');
+    if (isNaN(when)) throw new Error('Pick an appointment date');
+    outcome_(ref, u, { status: 'accepted', acceptedAt: new Date(), apptDate: when, clinic: clean_(r.clinic) },
+      'ACCEPTED by ' + displayName(u) + '. Appointment: ' + Utilities.formatDate(when, 'Africa/Johannesburg', 'EEE d MMM yyyy') + ', ' + clean_(r.clinic) + '.');
+    return thread_(r.id, u, false);
+  },
+
+  advise: function (r, u) {
+    var t = thread_(r.id, u, false);
+    if (!t.can.outcome) throw new Error('Not allowed');
+    need_(r, ['advice']);
+    var ref = find_('Referrals', 'id', r.id);
+    outcome_(ref, u, { status: 'advised', advice: clean_(r.advice, 5000) }, 'MANAGEMENT ADVISED by ' + displayName(u) + ':\n' + clean_(r.advice, 5000));
+    return thread_(r.id, u, false);
+  },
+
+  // ----- on call -----
+  listStaff: function (r, u) {
+    staffOnly_(u);
+    return {
+      staff: read_('Users').filter(function (x) { return x.status === 'active' && x.role !== 'referrer'; })
+        .map(function (x) { return { id: x.id, name: displayName(x), role: x.role, phone: x.phone }; })
+    };
+  },
+
+  goOnCall: function (r, u) {
+    if (RECEIVERS.indexOf(u.role) < 0) throw new Error('Your role cannot go on call');
+    var st = status_();
+    if (!st.inHours) throw new Error('On call only runs weekdays 08:00-16:00, excluding public holidays');
+    if (st.oncall && st.oncall.id !== u.id) throw new Error(st.oncall.name + ' is on call. They need to hand over to you.');
+    setOncall_(u, u, 'on call');
+    return { status: status_() };
+  },
+
+  handover: function (r, u) {
+    var st = status_();
+    if (!(st.oncall && st.oncall.id === u.id) && u.role !== 'consultant') throw new Error('Only the person on call (or a consultant) can hand over');
+    if (!st.inHours) throw new Error('Outside on-call hours');
+    var to = user_(r.toId);
+    if (!to || to.status !== 'active' || RECEIVERS.indexOf(to.role) < 0) throw new Error('Pick an MO, registrar or consultant');
+    setOncall_(to, u, 'handover');
+    push_([to.id], 'You are now on call', displayName(u) + ' handed GSH Ophthalmology referrals over to you', '');
+    return { status: status_() };
+  },
+
+  forceOffline: function (r, u) {
+    onCallOrConsultant_(u);
+    need_(r, ['reason']);
+    PropertiesService.getScriptProperties().setProperties({ forcedReason: clean_(r.reason, 300), forcedBy: displayName(u), forcedAt: String(Date.now()) });
+    log_('force offline', u, null, clean_(r.reason, 300));
+    statusChanged_();
+    return { status: status_() };
+  },
+
+  resumeOnline: function (r, u) {
+    onCallOrConsultant_(u);
+    clearForced_();
+    log_('back online', u, null, '');
+    statusChanged_();
+    return { status: status_() };
+  },
+
+  // ----- account approval (consultants) -----
+  pendingUsers: function (r, u) {
+    consultantOnly_(u);
+    return { users: read_('Users').filter(function (x) { return x.status === 'pending'; }).map(pub_) };
+  },
+
+  approve: function (r, u) {
+    consultantOnly_(u);
+    if (!ROLES[r.role]) throw new Error('Pick a role');
+    var t = find_('Users', 'id', r.id);
+    if (!t || t.status !== 'pending') throw new Error('Account not found');
+    set_('Users', t._row, { status: 'active', role: r.role, approvedBy: displayName(u) });
+    cache_().remove('u:' + t.id);
+    t.role = r.role;
+    log_('approve', u, t, ROLES[r.role]);
+    MailApp.sendEmail(t.email, 'EyeLink GSH account approved', 'Hi ' + t.name + ',\n\nYour EyeLink GSH account (' + ROLES[r.role] + ') has been approved. You can now log in.');
+    bump_();
+    return { ok: true };
+  },
+
+  reject: function (r, u) {
+    consultantOnly_(u);
+    var t = find_('Users', 'id', r.id);
+    if (!t || t.status !== 'pending') throw new Error('Account not found');
+    set_('Users', t._row, { status: 'rejected', approvedBy: displayName(u) });
+    log_('reject', u, t, '');
+    bump_();
+    return { ok: true };
+  }
+};
+
+// ---------- referral helpers ----------
+
+function thread_(id, u, opening) {
+  var ref = find_('Referrals', 'id', id);
+  if (!ref || !canView_(u, ref)) throw new Error('Referral not found');
+  var msgs = msgs_(id), parts = participants_(ref, msgs), st = status_();
+  var isPart = parts.indexOf(u.id) >= 0, isOncall = !!(st.oncall && st.oncall.id === u.id);
+  if (opening && !isPart && !(isOncall && ref.status === 'sent')) viewed_(u, ref);
+  if (u.role === 'referrer') msgs = msgs.filter(function (m) { return m.kind !== 'staff'; });
+
+  // ticks on my messages: read = a participant (or the on-call doctor) opened the chat after it; delivered = their app synced after it
+  var others = parts.concat(ref.status === 'sent' && st.oncall ? [st.oncall.id] : []).filter(function (x) { return x !== u.id; });
+  var lastRead = 0;
+  read_('Reads').forEach(function (x) { if (x.referralId === id && others.indexOf(x.userId) >= 0) lastRead = Math.max(lastRead, x.readAt); });
+  var seen = cache_().getAll(others.map(function (o) { return 'seen:' + o; }));
+  var lastSeen = Math.max.apply(null, [0].concat(Object.keys(seen).map(function (k) { return +seen[k]; })));
+  msgs.forEach(function (m) { if (m.senderId === u.id) m.tick = m.ts <= lastRead ? 'read' : m.ts <= lastSeen ? 'delivered' : 'sent'; });
+
+  // ticks only count reads by participants/on-call, so non-participant (anonymous) reads are recorded harmlessly
+  markRead_(id, u.id, ref.lastMsgAt || ref.created);
+
+  var canMsg = u.role === 'referrer' ? ref.referrerId === u.id
+    : u.role === 'consultant' || (RECEIVERS.indexOf(u.role) >= 0 && (isPart || (isOncall && ref.status === 'sent')));
+  var detail = strip_(ref);
+  detail.files = JSON.parse(ref.files || '[]');
+  if (ref.assigneeId) { var a = user_(ref.assigneeId); detail.assigneePhone = a && a.phone; }
+  return {
+    ref: detail, msgs: msgs,
+    can: {
+      message: canMsg,
+      intervene: u.role === 'consultant' && !isPart,
+      outcome: RECEIVERS.indexOf(u.role) >= 0 && (isPart || isOncall || u.role === 'consultant')
+    }
+  };
+}
+
+function participants_(ref, msgs) {
+  var p = [ref.referrerId, ref.assigneeId];
+  msgs.forEach(function (m) { if (m.kind === 'msg' || m.kind === 'intervention') p.push(m.senderId); });
+  return p.filter(function (x, i) { return x && p.indexOf(x) === i; });
+}
+
+function viewed_(u, ref) {
+  var k = 'view:' + u.id + ':' + ref.id, c = cache_();
+  if (c.get(k)) return;
+  c.put(k, '1', 21600);
+  log_('viewed referral', u, ref.id, '');                       // audit trail for every non-participant view
+  if (u.role === 'mo' || u.role === 'registrar') {               // consultants/techs/clerks view silently
+    addMsg_(ref, u, 'staff', displayName(u) + ' viewed this referral');
+    bump_();
+  }
+}
+
+function addMsg_(ref, u, kind, text, files) {
+  var now = new Date();
+  append_('Messages', {
+    id: 'M' + Utilities.getUuid().slice(0, 8), referralId: ref.id, ts: now, senderId: u ? u.id : '',
+    sender: u ? displayName(u) : 'GSH Ophthalmology', kind: kind, text: text || '', files: JSON.stringify(files || [])
+  });
+  if (kind === 'staff') return;
+  var patch = { updated: now, lastMsgAt: now, lastMsg: (text || 'Attachment').slice(0, 80) };
+  if (u && u.role !== 'referrer' && !ref.firstResponseAt) patch.firstResponseAt = now;
+  set_('Referrals', ref._row, patch);
+  if (!u) return;
+  var st = status_(), to = participants_(ref, msgs_(ref.id)).concat(ref.status === 'sent' && st.oncall ? [st.oncall.id] : [])
+    .filter(function (x) { return x !== u.id; });
+  push_(to, 'New message: ' + TRIAGE_INFO[ref.triage].label + ' referral', (kind === 'intervention' ? 'Consultant: ' : '') + (ref.reason || ''), ref.id, false);
+}
+
+function outcome_(ref, u, patch, text) {
+  patch.updated = new Date();
+  patch.assigneeId = u.id;
+  patch.assignee = displayName(u);
+  set_('Referrals', ref._row, patch);
+  ref.assigneeId = u.id;
+  addMsg_(ref, u, 'system', text);
+  bump_();
+}
+
+function msgs_(id) {
+  var s = sh_('Messages'), lr = s.getLastRow(), h = TABS.Messages;
+  if (lr < 2) return [];
+  var rows = s.getRange(2, 2, lr - 1, 1).createTextFinder(id).matchEntireCell(true).findAll().map(function (c) { return c.getRow(); });
+  if (!rows.length) return [];
+  var a = Math.min.apply(null, rows), b = Math.max.apply(null, rows);
+  return s.getRange(a, 1, b - a + 1, h.length).getValues().filter(function (r) { return r[1] === id; }).map(function (r) {
+    var m = {};
+    h.forEach(function (k, j) { m[k] = r[j] instanceof Date ? r[j].getTime() : r[j]; });
+    m.files = JSON.parse(m.files || '[]');
+    return m;
+  });
+}
+
+function summary_(x, readAt) {
+  return {
+    id: x.id, created: x.created, triage: x.triage, status: x.status, patient: x.patientName + ' ' + x.patientSurname,
+    idNumber: String(x.idNumber), folderNumber: String(x.folderNumber), reason: x.reason, referrer: x.referrer, referrerInstitution: x.referrerInstitution,
+    assignee: x.assignee, assigneeId: x.assigneeId, firstResponseAt: x.firstResponseAt, lastMsgAt: x.lastMsgAt, lastMsg: x.lastMsg,
+    unread: !!x.lastMsgAt && x.lastMsgAt > (readAt || 0)
+  };
+}
+
+function myReads_(uid) {
+  var out = {};
+  read_('Reads').forEach(function (x) { if (x.userId === uid) out[x.referralId] = x.readAt; });
+  return out;
+}
+
+function markRead_(refId, uid, upTo) {   // upTo given: skip the write if already read past it
+  var now = Date.now();
+  var mine = function () { return read_('Reads').filter(function (x) { return x.referralId === refId && x.userId === uid; })[0]; };
+  if (upTo && (mine() || {}).readAt >= upTo) return;
+  locked_(function () {
+    var row = mine();
+    if (row) set_('Reads', row._row, { readAt: new Date(now) });
+    else append_('Reads', { referralId: refId, userId: uid, readAt: new Date(now) });
+  });
+}
+
+function attach_(ids, refId, u) {
+  return ids.map(function (fid) {
+    var f = DriveApp.getFileById(fid), meta = JSON.parse(f.getDescription() || '{}');
+    if (meta.by !== u.id) throw new Error('Attachment not found');
+    meta.refs = (meta.refs || []).concat([refId]);
+    f.setDescription(JSON.stringify(meta));
+    return { id: fid, name: f.getName(), mime: f.getMimeType() };
+  });
+}
+
+function canView_(u, ref) { return u.role !== 'referrer' || ref.referrerId === u.id; }
+
+function deleteDraft_(uid) {
+  locked_(function () { var d = find_('Drafts', 'userId', uid); if (d) sh_('Drafts').deleteRow(d._row); });
+}
+
+// ---------- on call ----------
+
+function status_() {
+  var c = cache_(), j = c.get('status');
+  if (j) return JSON.parse(j);
+  var p = PropertiesService.getScriptProperties().getProperties();
+  var hours = inHours(new Date(), setting_('extra_holidays'));
+  var oc = hours && p.oncallId ? user_(p.oncallId) : null;
+  var forced = p.forcedReason ? { reason: p.forcedReason, by: p.forcedBy, at: +p.forcedAt } : null;
+  var online = !!(hours && oc && !forced);
+  var s = {
+    online: online, inHours: hours, forced: forced,
+    oncall: oc ? { id: oc.id, name: displayName(oc), phone: oc.phone } : null,
+    message: online ? '' : (forced ? 'Referrals are paused: ' + forced.reason + '. ' : '') + setting_('offline_message')
+  };
+  c.put('status', JSON.stringify(s), 60);
+  return s;
+}
+
+function setOncall_(target, by, action) {
+  PropertiesService.getScriptProperties().setProperty('oncallId', target.id);
+  log_(action, by, target, '');
+  statusChanged_();
+}
+
+function clearForced_() {
+  var p = PropertiesService.getScriptProperties();
+  ['forcedReason', 'forcedBy', 'forcedAt'].forEach(function (k) { p.deleteProperty(k); });
+}
+
+function statusChanged_() { cache_().remove('status'); bump_(); }
+
+function onCallOrConsultant_(u) {
+  var st = status_();
+  if (u.role !== 'consultant' && !(st.oncall && st.oncall.id === u.id)) throw new Error('Only the person on call or a consultant can do this');
+}
+
+// Time trigger (every 5 min): end-of-day auto off, roster, red escalation.
+function tick() {
+  var p = PropertiesService.getScriptProperties(), now = new Date(), hours = inHours(now, setting_('extra_holidays')), today = ymd(now);
+  if (!hours && (p.getProperty('oncallId') || p.getProperty('forcedReason'))) {
+    p.deleteProperty('oncallId');
+    clearForced_();
+    log_('auto off', null, null, 'Outside on-call hours');
+    statusChanged_();
+  }
+  if (hours && p.getProperty('rosterDay') !== today) {
+    p.setProperty('rosterDay', today);
+    var r = read_('Roster').filter(function (x) { return (typeof x.date === 'number' ? ymd(new Date(x.date)) : String(x.date).slice(0, 10)) === today; })[0];
+    var u = r && find_('Users', 'email', normEmail_(r.email));
+    if (u && u.status === 'active' && RECEIVERS.indexOf(u.role) >= 0 && !p.getProperty('oncallId')) {
+      setOncall_(u, null, 'roster');
+      push_([u.id], 'You are on call', 'You are rostered on call for GSH Ophthalmology today', '');
+    }
+  }
+  var st = status_();
+  if (!st.oncall) return;
+  read_('Referrals', DATA_COLS).forEach(function (x) {
+    if (x.triage === 'red' && x.status === 'sent' && !x.firstResponseAt && now - (x.escalatedAt || x.created) >= RED_MS) {
+      set_('Referrals', x._row, { escalatedAt: now, updated: now });
+      push_([st.oncall.id], 'RED referral unanswered', x.reason + ' - waiting ' + Math.round((now - x.created) / 60000) + ' min', x.id, true);
+      bump_();
+    }
+  });
+}
+
+function ymd(d) { return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2); }
+
+function easter(y) {   // anonymous Gregorian algorithm
+  var a = y % 19, b = Math.floor(y / 100), c = y % 100, d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25),
+    g = Math.floor((b - f + 1) / 3), h = (19 * a + b - d - g + 15) % 30, i = Math.floor(c / 4), k = c % 4,
+    l = (32 + 2 * e + 2 * i - h - k) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451), n = h + l - 7 * m + 114;
+  return new Date(y, Math.floor(n / 31) - 1, (n % 31) + 1);
+}
+
+function saHolidays(y) {   // SA public holidays; a Sunday holiday moves to Monday
+  var s = {};
+  ['01-01', '03-21', '04-27', '05-01', '06-16', '08-09', '09-24', '12-16', '12-25', '12-26'].forEach(function (md) {
+    var d = new Date(y, +md.slice(0, 2) - 1, +md.slice(3));
+    s[ymd(d)] = 1;
+    if (d.getDay() === 0) s[ymd(new Date(y, d.getMonth(), d.getDate() + 1))] = 1;
+  });
+  var e = easter(y);
+  s[ymd(new Date(y, e.getMonth(), e.getDate() - 2))] = 1;   // Good Friday
+  s[ymd(new Date(y, e.getMonth(), e.getDate() + 1))] = 1;   // Family Day
+  return s;
+}
+
+function inHours(d, extraHolidays) {
+  var dow = d.getDay(), key = ymd(d), mins = d.getHours() * 60 + d.getMinutes();
+  if (dow === 0 || dow === 6 || saHolidays(d.getFullYear())[key] || String(extraHolidays || '').indexOf(key) >= 0) return false;
+  return mins >= 8 * 60 && mins < 16 * 60;
+}
+
+// ---------- push (Firebase Cloud Messaging) ----------
+// Script property FCM_SERVICE_ACCOUNT = the service-account JSON from Firebase. Without it, push is skipped and the app relies on polling.
+
+function push_(userIds, title, body, refId, urgent) {
+  var sa = prop_('FCM_SERVICE_ACCOUNT');
+  if (!sa || !userIds.length) return;
+  try {
+    sa = JSON.parse(sa);
+    var tokens = [];
+    userIds.forEach(function (id) { var u = user_(id); if (u) tokens = tokens.concat(JSON.parse(u.pushTokens || '[]')); });
+    if (!tokens.length) return;
+    var base = setting_('app_url') || '', access = fcmAccess_(sa), link = base + (refId ? '#/r/' + refId : '');
+    UrlFetchApp.fetchAll(tokens.map(function (t) {
+      return {
+        url: 'https://fcm.googleapis.com/v1/projects/' + sa.project_id + '/messages:send', method: 'post', contentType: 'application/json',
+        headers: { Authorization: 'Bearer ' + access }, muteHttpExceptions: true,
+        payload: JSON.stringify({ message: { token: t, data: { refId: refId || '', urgent: urgent ? '1' : '' }, webpush: {
+          headers: { Urgency: 'high' },
+          notification: { title: title, body: body || '', tag: refId || 'eyelink', renotify: true, requireInteraction: !!urgent, vibrate: urgent ? [600, 200, 600, 200, 600] : [300, 100, 300], icon: base + 'icon.svg' },
+          fcm_options: link ? { link: link } : undefined
+        } } })
+      };
+    }));
+    // ponytail: dead tokens are never pruned; at most 5 per user so harmless
+  } catch (e) { console.warn('push failed', e); }
+}
+
+function fcmAccess_(sa) {
+  var c = cache_(), t = c.get('fcm');
+  if (t) return t;
+  var now = Math.floor(Date.now() / 1000);
+  var b64 = function (o) { return Utilities.base64EncodeWebSafe(JSON.stringify(o)).replace(/=+$/, ''); };
+  var unsigned = b64({ alg: 'RS256', typ: 'JWT' }) + '.' + b64({ iss: sa.client_email, scope: 'https://www.googleapis.com/auth/firebase.messaging', aud: 'https://oauth2.googleapis.com/token', iat: now, exp: now + 3600 });
+  var sig = Utilities.base64EncodeWebSafe(Utilities.computeRsaSha256Signature(unsigned, sa.private_key)).replace(/=+$/, '');
+  var res = JSON.parse(UrlFetchApp.fetch('https://oauth2.googleapis.com/token', { method: 'post', payload: { grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: unsigned + '.' + sig } }).getContentText());
+  c.put('fcm', res.access_token, 3000);
+  return res.access_token;
+}
+
+// ---------- auth / users ----------
+
+function auth_(token) {
+  if (!token) throw new Error('AUTH');
+  var th = sha_(token), c = cache_(), uid = c.get('s:' + th);
+  if (!uid) {
+    var s = find_('Sessions', 'tokenHash', th);
+    if (!s || s.expires < Date.now()) throw new Error('AUTH');
+    uid = s.userId;
+    c.put('s:' + th, uid, 21600);
+  }
+  var u = user_(uid);
+  if (!u || u.status !== 'active') throw new Error('AUTH');
+  c.put('seen:' + u.id, String(Date.now()), 21600);
+  return u;
+}
+
+function session_(u) {
+  var t = Utilities.getUuid() + Utilities.getUuid();
+  append_('Sessions', { tokenHash: sha_(t), userId: u.id, expires: new Date(Date.now() + 30 * 864e5) });
+  return { token: t };
+}
+
+function user_(id) {
+  var c = cache_(), k = 'u:' + id, j = c.get(k);
+  if (j) return JSON.parse(j);
+  var u = find_('Users', 'id', id);
+  if (!u) return null;
+  delete u.salt; delete u.hash;
+  c.put(k, JSON.stringify(u), 300);
+  return u;
+}
+
+function pub_(u) {
+  return { id: u.id, name: displayName(u), first: u.name, surname: u.surname, role: u.role, email: u.email, phone: u.phone, institution: u.institution, profession: u.profession, hpcsa: u.hpcsa, degree: u.degree };
+}
+
+function consultants_() {
+  return read_('Users').filter(function (x) { return x.role === 'consultant' && x.status === 'active'; }).map(function (x) { return x.id; });
+}
+
+function staffOnly_(u) { if (u.role === 'referrer') throw new Error('Not allowed'); }
+function consultantOnly_(u) { if (u.role !== 'consultant') throw new Error('Consultants only'); }
+
+function sha_(s) {
+  return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(s), Utilities.Charset.UTF_8)
+    .map(function (b) { return ('0' + (b & 255).toString(16)).slice(-2); }).join('');
+}
+
+// ponytail: iterated salted SHA-256 (Apps Script has no bcrypt/PBKDF2); raise rounds if login stays fast
+function pwHash_(pw, salt) { var h = salt + pw; for (var i = 0; i < 300; i++) h = sha_(h + salt); return h; }
+
+// ---------- sheet plumbing ----------
+
+function cache_() { return CacheService.getScriptCache(); }
+function prop_(k) { return PropertiesService.getScriptProperties().getProperty(k); }
+function sh_(n) { return SpreadsheetApp.getActive().getSheetByName(n); }
+function bump_() { cache_().put('v', String(Date.now()), 21600); }
+
+function locked_(fn) {
+  var l = LockService.getScriptLock();
+  if (l.hasLock()) return fn();
+  l.waitLock(20000);
+  try { return fn(); } finally { l.releaseLock(); }
+}
+
+function read_(n, width) {
+  var s = sh_(n), h = TABS[n], w = width || h.length, lr = s.getLastRow();
+  if (lr < 2) return [];
+  return s.getRange(2, 1, lr - 1, w).getValues().map(function (r, i) {
+    var o = { _row: i + 2 };
+    for (var j = 0; j < w; j++) o[h[j]] = r[j] instanceof Date ? r[j].getTime() : r[j];
+    return o;
+  });
+}
+
+function find_(n, col, val) {
+  var s = sh_(n), c = TABS[n].indexOf(col) + 1, lr = s.getLastRow();
+  if (lr < 2 || val === '' || val == null) return null;
+  var cell = s.getRange(2, c, lr - 1, 1).createTextFinder(String(val)).matchEntireCell(true).findNext();
+  if (!cell) return null;
+  var w = n === 'Referrals' ? DATA_COLS : TABS[n].length, vals = s.getRange(cell.getRow(), 1, 1, w).getValues()[0], o = { _row: cell.getRow() };
+  for (var j = 0; j < w; j++) o[TABS[n][j]] = vals[j] instanceof Date ? vals[j].getTime() : vals[j];
+  return o;
+}
+
+// User text is prefixed with ' so Sheets stores it as text: no formula injection, no lost leading zeros on ID/phone numbers.
+function safe_(v) { return typeof v === 'string' && /^[=+\-@0-9']/.test(v) ? "'" + v : v; }
+
+function append_(n, o) {
+  return locked_(function () {
+    sh_(n).appendRow(TABS[n].map(function (k) { return o[k] == null ? '' : safe_(o[k]); }));
+    return sh_(n).getLastRow();
+  });
+}
+
+function set_(n, row, o) {
+  var s = sh_(n);
+  Object.keys(o).forEach(function (k) {
+    var c = TABS[n].indexOf(k);
+    if (c < 0) throw new Error('Unknown column ' + k);
+    s.getRange(row, c + 1).setValue(o[k] == null ? '' : safe_(o[k]));
+  });
+}
+
+function strip_(o) { var c = {}; Object.keys(o).forEach(function (k) { if (k !== '_row') c[k] = o[k]; }); return c; }
+
+function log_(action, by, target, reason) {
+  append_('Log', {
+    ts: new Date(), action: action, byId: by ? by.id : '', by: by ? displayName(by) : 'system',
+    target: target ? (target.id ? displayName(target) : String(target)) : '', reason: reason || ''
+  });
+}
+
+function setting_(k) {
+  var c = cache_(), j = c.get('settings'), s;
+  if (j) s = JSON.parse(j);
+  else {
+    s = {};
+    read_('Settings').forEach(function (x) { s[x.key] = String(x.value); });
+    c.put('settings', JSON.stringify(s), 300);
+  }
+  return s[k] != null && s[k] !== '' ? s[k] : DEFAULT_SETTINGS[k];
+}
+
+function folder_() {
+  var id = prop_('FOLDER_ID');
+  if (id) return DriveApp.getFolderById(id);
+  var f = DriveApp.createFolder('EyeLink GSH Files (private)');
+  PropertiesService.getScriptProperties().setProperty('FOLDER_ID', f.getId());
+  return f;
+}
+
+function need_(o, keys) {
+  keys.forEach(function (k) { if (!String(o[k] == null ? '' : o[k]).trim()) throw new Error('Missing: ' + k.replace(/([A-Z])/g, ' $1').toLowerCase()); });
+}
+function clean_(s, max) { return String(s == null ? '' : s).trim().slice(0, max || 300); }
+function normEmail_(e) { e = String(e || '').trim().toLowerCase(); return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e) ? e : ''; }
+
+// ---------- one-time setup: run from the Apps Script editor ----------
+
+function setup() {
+  if (!prop_('OWNER_EMAIL')) throw new Error('First add Script Property OWNER_EMAIL (Project Settings > Script Properties)');
+  var ss = SpreadsheetApp.getActive();
+  Object.keys(TABS).forEach(function (n) {
+    var s = ss.getSheetByName(n) || ss.insertSheet(n);
+    if (s.getLastRow() === 0) {
+      s.appendRow(TABS[n]);
+      s.setFrozenRows(1);
+      s.getRange(1, 1, 1, TABS[n].length).setFontWeight('bold');
+    }
+  });
+  var st = ss.getSheetByName('Settings');
+  if (st.getLastRow() < 2) Object.keys(DEFAULT_SETTINGS).forEach(function (k) { st.appendRow([k, DEFAULT_SETTINGS[k]]); });
+  ss.getSheetByName('Referrals').setColumnWidths(DATA_COLS + 1, 4, 120);
+  ss.getSheetByName('Sessions').hideSheet();
+  var s1 = ss.getSheetByName('Sheet1');
+  if (s1) ss.deleteSheet(s1);
+  ScriptApp.getProjectTriggers().forEach(function (t) { ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('tick').timeBased().everyMinutes(5).create();
+  folder_();
+}

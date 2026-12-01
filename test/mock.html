@@ -50,6 +50,21 @@
       call('submitReferral', { token: T.optom, data: { referrerConfirmed: true, triage, reason, patientPhone: '0825550000', vaRight: '6/9', vaLeft: '6/60', clinicalSummary: 'Seen today.', questions: 'Please assess.', eyeR: [file], eyeL: [file], patientName: ['Sam', 'Lee', 'Ayesha', 'Thabo'][i], patientSurname: 'Patient' + (i + 1),
         idNumber, folderNumber: 'NEW', address: (i + 1) + ' Main Rd', suburb: 'Observatory', occupation: 'Teacher', vaRight: '6/9', vaLeft: '6/60', files: [] } });
     });
+    // ~6 months of history for the statistics dashboard (written straight to the sheet)
+    const INST = ['Obs Optometrists', 'Spec Savers Claremont', 'Mitchells Plain CHC', 'Vanguard CHC', 'Gugulethu CHC', 'Rondebosch GP'];
+    const SUBS = ['Observatory', 'Athlone', 'Khayelitsha', 'Mitchells Plain', 'Woodstock'], DOCS = ['Reg Istrar (Registrar)', 'Mo Officer (Medical Officer)', 'Nobody (offline)'];
+    for (let i = 0; i < 80; i++) {
+      const created = new Date(Date.now() - (i * 2.3 + 1) * 864e5); created.setHours(8 + i % 8, (i * 7) % 60);
+      const t = TRIAGE[[0, 1, 1, 2, 2, 2, 3, 3, 3, 3][i % 10]], responded = i % 11 !== 0;
+      const resp = responded ? new Date(+created + (t === 'red' ? 4 + (i % 5) * 4 : 25 + (i % 9) * 40) * 60000) : '';
+      const status = responded ? (i % 3 ? 'accepted' : 'advised') : 'sent';
+      append_('Referrals', { id: 'RH' + i, created, updated: created, triage: t, status, referrerId: 'demo', referrer: 'Demo referrer', referrerInstitution: INST[i % 6],
+        patientName: 'Demo', patientSurname: 'Patient ' + i, folderNumber: 'NEW', suburb: SUBS[i % 5],
+        facility: i % 5 === 2 ? 'Khayelitsha Hospital › Tygerberg Hospital' : 'Groote Schuur Hospital',
+        reason: TRIAGE_INFO[t].examples[i % TRIAGE_INFO[t].examples.length], oncall: DOCS[i % 3], assignee: responded ? DOCS[i % 2] : '',
+        firstResponseAt: resp, acceptedAt: status === 'accepted' ? resp : '', clinic: status === 'accepted' ? ['Eye casualty', 'Retina clinic', 'Glaucoma clinic', 'Cataract clinic'][i % 4] : '',
+        vaRightNote: i % 4 ? '' : 'EyeLink screen test (tumbling E, 2 m)' });
+    }
     const as = new URLSearchParams(location.search).get('as') || 'reg';
     localStorage.setItem('token', T[as]);
   </script>

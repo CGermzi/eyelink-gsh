@@ -6,9 +6,9 @@ var TABS = {
   Referrals: ['id', 'created', 'updated', 'triage', 'status', 'referrerId', 'referrer', 'referrerInstitution', 'referrerPhone',
     'patientName', 'patientSurname', 'idNumber', 'noIdReason', 'foreigner', 'docNumber', 'folderNumber', 'address', 'suburb', 'facility', 'occupation', 'patientPhone',
     'reason', 'vaRight', 'vaRightNote', 'vaLeft', 'vaLeftNote', 'clinicalSummary', 'questions', 'assigneeId', 'assignee', 'acceptedAt', 'apptDate', 'clinic', 'advice', 'firstResponseAt', 'escalatedAt',
-    'lastMsgAt', 'lastMsg', 'files', 'img1', 'img2', 'img3', 'img4'],
+    'oncall', 'participants', 'lastMsgAt', 'lastMsg', 'files', 'img1', 'img2', 'img3', 'img4'],
   Messages: ['id', 'referralId', 'ts', 'senderId', 'sender', 'kind', 'text', 'files'],   // kind: msg | intervention | system | staff (staff = hidden from referrer)
-  Reads: ['referralId', 'userId', 'readAt'],
+  Reads: ['referralId', 'userId', 'readAt', 'archivedAt'],
   Sessions: ['tokenHash', 'userId', 'expires'],
   Drafts: ['userId', 'startedAt', 'updated', 'json'],
   Log: ['ts', 'action', 'byId', 'by', 'target', 'reason'],
@@ -32,6 +32,7 @@ function doPost(e) {
   var out;
   try {
     var r = JSON.parse(e.postData.contents);
+    schema_();
     if (PUBLIC[r.action]) out = PUBLIC[r.action](r);
     else if (AUTHED[r.action]) out = AUTHED[r.action](r, auth_(r.token));
     else throw new Error('Unknown action');
@@ -126,9 +127,9 @@ var AUTHED = {
     var refs = read_('Referrals', DATA_COLS), reads = myReads_(u.id), cutoff = Date.now() - 60 * 864e5;
     // ponytail: staff list = open + last 60 days, older via search(); move to per-year sheets if this gets slow
     var mine = refs.filter(function (x) {
-      return u.role === 'referrer' ? x.referrerId === u.id : x.status === 'sent' || x.created > cutoff;
+      return u.role === 'referrer' ? x.referrerId === u.id : x.status === 'sent' || x.created > cutoff || mine_(x, u.id);
     });
-    var out = { v: v, status: st, me: pub_(u), refs: mine.map(function (x) { return summary_(x, reads[x.id]); }) };
+    var out = { v: v, status: st, me: pub_(u), refs: mine.map(function (x) { return summary_(x, reads[x.id], u.id); }) };
     if (u.role === 'consultant') out.pending = read_('Users').filter(function (x) { return x.status === 'pending'; }).length;
     if (r.openId) out.thread = thread_(r.openId, u, false);
     return out;
@@ -145,7 +146,39 @@ var AUTHED = {
       return [x.id, x.patientName + ' ' + x.patientSurname, x.idNumber, x.folderNumber, x.docNumber, x.referrer, x.referrerInstitution, x.reason]
         .join(' ').toLowerCase().indexOf(q) >= 0;
     }).slice(-50);
-    return { refs: hits.map(function (x) { return summary_(x, reads[x.id]); }) };
+    return { refs: hits.map(function (x) { return summary_(x, reads[x.id], u.id); }) };
+  },
+
+  // per-user archive: hides the referral from "Active" until there's a new message
+  archive: function (r, u) {
+    var ref = find_('Referrals', 'id', r.id);
+    if (!ref || !canView_(u, ref)) throw new Error('Referral not found');
+    locked_(function () {
+      var row = read_('Reads').filter(function (x) { return x.referralId === r.id && x.userId === u.id; })[0], at = r.on ? new Date() : '';
+      if (row) set_('Reads', row._row, { archivedAt: at });
+      else append_('Reads', { referralId: r.id, userId: u.id, readAt: new Date(), archivedAt: at });
+    });
+    bump_();
+    return { ok: true };
+  },
+
+  // admin dashboard data: no patient identifiers
+  stats: function (r, u) {
+    consultantOnly_(u);
+    var users = read_('Users'), byId = {};
+    users.forEach(function (x) { byId[x.id] = x; });
+    return {
+      refs: read_('Referrals', DATA_COLS).map(function (x) {
+        return {
+          created: x.created, triage: x.triage, status: x.status, institution: x.referrerInstitution, profession: (byId[x.referrerId] || {}).profession || '',
+          facility: x.facility, suburb: x.suburb, reason: x.reason, oncall: x.oncall, assignee: x.assignee, firstResponseAt: x.firstResponseAt,
+          acceptedAt: x.acceptedAt, clinic: x.clinic, vaTest: /EyeLink/.test(x.vaRightNote + ' ' + x.vaLeftNote)
+        };
+      }),
+      log: read_('Log').filter(function (l) { return l.action !== 'viewed referral'; })
+        .map(function (l) { return { ts: l.ts, action: l.action, by: l.by, target: l.target, reason: l.reason }; }),
+      users: users.filter(function (x) { return x.status === 'active'; }).map(function (x) { return { role: x.role, profession: x.profession, created: x.created }; })
+    };
   },
 
   logout: function (r) {
@@ -245,6 +278,7 @@ var AUTHED = {
     var row = {
       id: id, created: now, updated: now, triage: d.triage, status: 'sent',
       referrerId: u.id, referrer: displayName(u), referrerInstitution: u.institution, referrerPhone: u.phone,
+      oncall: st.oncall ? st.oncall.name : 'Nobody (offline)', participants: u.id,
       patientName: clean_(d.patientName), patientSurname: clean_(d.patientSurname), idNumber: String(d.idNumber || '').replace(/\s/g, ''),
       noIdReason: clean_(d.idNumber ? '' : d.noIdReason), foreigner: d.idNumber ? '' : d.foreigner, docNumber: clean_(d.docNumber),
       folderNumber: clean_(d.folderNumber), address: clean_(d.address), suburb: clean_(d.suburb), facility: clean_(d.facility),   // referral path from CapeRefer, worked out in the form
@@ -444,6 +478,8 @@ function addMsg_(ref, u, kind, text, files) {
   if (kind === 'staff') return;
   var patch = { updated: now, lastMsgAt: now, lastMsg: (text || 'Attachment').slice(0, 80) };
   if (u && u.role !== 'referrer' && !ref.firstResponseAt) patch.firstResponseAt = now;
+  var ps = String(ref.participants || '').split(',').filter(String);
+  if (u && ps.indexOf(u.id) < 0) { ps.push(u.id); patch.participants = ps.join(','); ref.participants = patch.participants; }
   set_('Referrals', ref._row, patch);
   if (!u) return;
   var st = status_(), to = participants_(ref, msgs_(ref.id)).concat(ref.status === 'sent' && st.oncall ? [st.oncall.id] : [])
@@ -475,18 +511,24 @@ function msgs_(id) {
   });
 }
 
-function summary_(x, readAt) {
+function summary_(x, rd, uid) {
+  rd = rd || {};
   return {
     id: x.id, created: x.created, triage: x.triage, status: x.status, patient: x.patientName + ' ' + x.patientSurname,
     idNumber: String(x.idNumber), folderNumber: String(x.folderNumber), reason: x.reason, referrer: x.referrer, referrerInstitution: x.referrerInstitution,
-    assignee: x.assignee, assigneeId: x.assigneeId, firstResponseAt: x.firstResponseAt, lastMsgAt: x.lastMsgAt, lastMsg: x.lastMsg,
-    unread: !!x.lastMsgAt && x.lastMsgAt > (readAt || 0)
+    assignee: x.assignee, assigneeId: x.assigneeId, oncall: x.oncall, firstResponseAt: x.firstResponseAt, lastMsgAt: x.lastMsgAt, lastMsg: x.lastMsg,
+    mine: mine_(x, uid), unread: !!x.lastMsgAt && x.lastMsgAt > (rd.readAt || 0),
+    archived: !!rd.archivedAt && rd.archivedAt >= (x.lastMsgAt || x.created)
   };
+}
+
+function mine_(x, uid) {   // involved: referrer, assignee, or has messaged / given an outcome
+  return x.referrerId === uid || x.assigneeId === uid || String(x.participants || '').split(',').indexOf(uid) >= 0;
 }
 
 function myReads_(uid) {
   var out = {};
-  read_('Reads').forEach(function (x) { if (x.userId === uid) out[x.referralId] = x.readAt; });
+  read_('Reads').forEach(function (x) { if (x.userId === uid) out[x.referralId] = { readAt: x.readAt, archivedAt: x.archivedAt }; });
   return out;
 }
 
@@ -789,6 +831,28 @@ function need_(o, keys) {
 function clean_(s, max) { return String(s == null ? '' : s).trim().slice(0, max || 300); }
 function normEmail_(e) { e = String(e || '').trim().toLowerCase(); return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e) ? e : ''; }
 
+// ---------- schema: keep header rows in step with TABS ----------
+
+function schema_() {
+  var c = cache_(), k = 'hdr:' + Object.keys(TABS).map(function (n) { return TABS[n].length; }).join('.');
+  if (c.get(k)) return;
+  ensureHeaders_();
+  c.put(k, '1', 21600);
+}
+
+// Rewrites a header row only when that's safe: the tab has no data yet, or the new columns were added at the end.
+function ensureHeaders_() {
+  var ss = SpreadsheetApp.getActive();
+  Object.keys(TABS).forEach(function (n) {
+    var s = ss.getSheetByName(n), want = TABS[n];
+    if (!s || s.getLastRow() === 0) return;
+    var have = s.getRange(1, 1, 1, Math.max(s.getLastColumn(), 1)).getValues()[0].filter(String);
+    if (have.slice(0, want.length).join() === want.join()) return;
+    if (s.getLastRow() <= 1 || want.slice(0, have.length).join() === have.join()) s.getRange(1, 1, 1, want.length).setValues([want]).setFontWeight('bold');
+    else console.error('Header mismatch on ' + n + ': its data was written with old columns; fix by hand');
+  });
+}
+
 // ---------- one-time setup: run from the Apps Script editor ----------
 
 function setup() {
@@ -804,6 +868,7 @@ function setup() {
   });
   var st = ss.getSheetByName('Settings');
   if (st.getLastRow() < 2) Object.keys(DEFAULT_SETTINGS).forEach(function (k) { st.appendRow([k, DEFAULT_SETTINGS[k]]); });
+  ensureHeaders_();
   ss.getSheetByName('Referrals').setColumnWidths(DATA_COLS + 1, 4, 120);
   ss.getSheetByName('Sessions').hideSheet();
   var s1 = ss.getSheetByName('Sheet1');

@@ -42,6 +42,11 @@
         this.s.rows[this.r - 1][this.c - 1] = conv(v);
         return this;
       },
+      setValues: function (rows) {
+        var self = this;
+        rows.forEach(function (row, i) { row.forEach(function (v, j) { new Range(self.s, self.r + i, self.c + j, 1, 1).setValue(v); }); });
+        return this;
+      },
       setFontWeight: function () { return this; },
       createTextFinder: function (text) {
         var self = this, t = String(text).toLowerCase();

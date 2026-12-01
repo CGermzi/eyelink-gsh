@@ -31,6 +31,16 @@ const statusNow = () => ok('sync', { token: owner }).status;
 
 gas.PropertiesService.getScriptProperties().setProperty('OWNER_EMAIL', 'owner@example.com');
 ctx.setup();
+gas.sheets.Reads.rows[0] = ['referralId', 'userId', 'readAt'];
+gas.sheets.Log.rows[0] = ['ts', 'action'];
+gas.sheets.Log.rows.push(['x', 'y']);
+gas.sheets.Roster.rows[0] = ['email', 'date'];
+gas.sheets.Roster.rows.push(['a', 'b']);
+ctx.ensureHeaders_();
+assert.deepStrictEqual(gas.sheets.Reads.rows[0], [...ctx.TABS.Reads], 'empty tab: header rewritten');
+assert.deepStrictEqual(gas.sheets.Log.rows[0], [...ctx.TABS.Log], 'columns added at the end: header extended');
+assert.deepStrictEqual(gas.sheets.Roster.rows[0], ['email', 'date'], 'reordered with data: left alone');
+gas.sheets.Log.rows.pop(); gas.sheets.Roster.rows = [ctx.TABS.Roster];
 
 // --- accounts ---
 const owner = ok('signup', { name: 'Casper', surname: 'G', email: 'Owner@Example.com', phone: '082 000 0001', password: 'password1' }).token;
@@ -142,6 +152,28 @@ assert.strictEqual(ref.status, 'accepted');
 assert(/ACCEPTED/.test(ok('open', { token: opt, id: refId }).msgs.at(-1).text));
 assert.strictEqual(ok('search', { token: mo, q: 'patient' }).refs.length, 1);
 assert.strictEqual(ok('search', { token: opt, q: 'patient' }).refs.length, 1);
+
+// involvement, archive, on-call recorded, stats
+ref = rows('Referrals')[0];
+assert(/Registrar/.test(ref.oncall), 'on-call doctor at submission recorded');
+let regSync = ok('sync', { token: reg }).refs.find(x => x.id === refId);
+assert(regSync.mine && !regSync.archived, 'registrar who accepted is involved');
+assert(!ok('sync', { token: mo }).refs.find(x => x.id === refId).mine, 'MO who only viewed is not involved');
+ok('archive', { token: reg, id: refId, on: true });
+assert(ok('sync', { token: reg }).refs.find(x => x.id === refId).archived, 'archived for the registrar');
+assert(!ok('sync', { token: owner }).refs.find(x => x.id === refId).archived, 'archive is per user');
+clock.now += 1000;
+ok('sendMessage', { token: opt, id: refId, text: 'Patient asks about time' });
+assert(!ok('sync', { token: reg }).refs.find(x => x.id === refId).archived, 'new message brings it back to active');
+ok('archive', { token: reg, id: refId, on: true });
+ok('archive', { token: reg, id: refId, on: false });
+assert(!ok('sync', { token: reg }).refs.find(x => x.id === refId).archived, 'unarchive');
+fails('stats', { token: reg }, /Consultants only/);
+const st1 = ok('stats', { token: owner });
+assert.strictEqual(st1.refs.length, 1);
+assert(st1.refs[0].firstResponseAt && st1.refs[0].profession === 'Optometrist' && /Registrar/.test(st1.refs[0].oncall));
+assert(!('patientName' in st1.refs[0]) && !('idNumber' in st1.refs[0]), 'no patient identifiers in stats');
+assert(st1.users.length >= 4 && st1.log.every(l => l.action !== 'viewed referral'));
 
 // handover + force offline
 const staff = ok('listStaff', { token: reg }).staff;

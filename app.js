@@ -164,6 +164,7 @@ function Main() {
     : hash === '#/oncall' ? html`<${OnCall} ...${props} />`
     : hash === '#/approvals' ? html`<${Approvals} ...${props} />`
     : hash === '#/me' ? html`<${Me} ...${props} />`
+    : hash === '#/stats' ? html`<${Stats} ...${props} />`
     : html`<${List} ...${props} />`;
   return html`<${Header} d=${d} hash=${hash} />${page}`;
 }
@@ -182,6 +183,7 @@ function Header({ d, hash }) {
       ${tab('', 'Referrals', d.refs.filter(r => r.unread).length)}
       ${staff && tab('#/oncall', 'On call')}
       ${d.me.role === 'consultant' && tab('#/approvals', 'Approvals', d.pending)}
+      ${d.me.role === 'consultant' && tab('#/stats', 'Stats')}
       ${tab('#/me', 'Me')}
     </nav>
   </header>`;
@@ -202,40 +204,75 @@ function Item({ r }) {
   </a>`;
 }
 
+// Filters survive leaving the list (open a referral, come back) for this session.
+const listPrefs = { tab: 'mine', arch: false, q: '', status: '', triage: '', doc: '', sort: 'triage' };
+const rank = r => TRIAGE.indexOf(r.triage);
+const lastAct = r => r.lastMsgAt || r.created;
+const SORTS = {
+  triage: (a, b) => ((a.status === 'sent') !== (b.status === 'sent') ? (a.status === 'sent' ? -1 : 1) : 0)
+    || (a.status === 'sent' ? (isEsc(b) - isEsc(a)) || (rank(a) - rank(b)) || (a.created - b.created) : lastAct(b) - lastAct(a)),
+  newest: (a, b) => b.created - a.created,
+  oldest: (a, b) => a.created - b.created,
+  activity: (a, b) => lastAct(b) - lastAct(a)
+};
+const STATUS_FILTERS = {
+  unreplied: r => r.status === 'sent' && !r.firstResponseAt,
+  sent: r => r.status === 'sent',
+  accepted: r => r.status === 'accepted',
+  advised: r => r.status === 'advised'
+};
+
 function List({ d }) {
   const staff = d.me.role !== 'referrer';
-  const [q, setQ] = useState(''), [mine, setMine] = useState(false), [older, setOlder] = useState(null), [draft, setDraft] = useState(null);
+  const [p, setP] = useState(listPrefs), [older, setOlder] = useState(null), [draft, setDraft] = useState(null);
+  const upd = patch => { Object.assign(listPrefs, patch); setP({ ...listPrefs }); };
   useEffect(() => { if (!staff) api('getDraft').then(setDraft).catch(() => {}); }, []);
+  const seg = (key, opts) => html`<div class="seg">${opts.map(([v, label, n]) =>
+    html`<button type="button" class=${p[key] === v ? 'on' : ''} onClick=${() => upd({ [key]: v })}>${label}${n ? html` <b class="badge">${n}</b>` : ''}</button>`)}</div>`;
+  const unread = list => list.filter(r => r.unread).length || '';
 
   if (!staff) {
-    const refs = [...d.refs].sort((a, b) => (b.lastMsgAt || b.created) - (a.lastMsgAt || a.created));
     const draftOk = draft && draft.startedAt && Date.now() - draft.startedAt < 864e5;
+    const refs = d.refs.filter(r => r.archived === p.arch).sort(SORTS.activity);
     return html`<main>
       ${!d.status.online && html`<div class="alert">${withTel(d.status.message)}</div>`}
       ${d.status.online || draftOk
         ? html`<a class="btn big" href="#/new">${draft && draft.startedAt ? 'Continue draft referral' : '+ New referral'}</a>`
         : html`<button class="btn big" disabled>Not accepting referrals</button>`}
-      <h3>My referrals</h3>
-      ${refs.length ? refs.map(r => html`<${Item} r=${r} />`) : html`<p class="muted">No referrals yet.</p>`}
+      ${seg('arch', [[false, 'Active', unread(d.refs.filter(r => !r.archived))], [true, 'Archived']])}
+      ${refs.length ? refs.map(r => html`<${Item} r=${r} />`) : html`<p class="muted center">${p.arch ? 'Nothing archived.' : 'No active referrals.'}</p>`}
     </main>`;
   }
 
-  const rank = r => TRIAGE.indexOf(r.triage);
-  const match = r => !q || [r.id, r.patient, r.idNumber, r.folderNumber, r.referrer, r.referrerInstitution, r.reason].join(' ').toLowerCase().includes(q.toLowerCase());
-  const refs = (older || d.refs).filter(r => match(r) && (!mine || r.assigneeId === d.me.id));
-  const waiting = refs.filter(r => r.status === 'sent').sort((a, b) => (isEsc(b) - isEsc(a)) || (rank(a) - rank(b)) || (a.created - b.created));
-  const rest = refs.filter(r => r.status !== 'sent').sort((a, b) => (b.lastMsgAt || b.created) - (a.lastMsgAt || a.created));
-  const searchOld = async e => { e.preventDefault(); if (q.length >= 2) setOlder((await api('search', { q })).refs); };
+  const all = older || d.refs;
+  const docs = [...new Set(d.refs.flatMap(r => [r.assignee, r.oncall]).filter(x => x && !/^Nobody/.test(x)))].sort();
+  const q = p.q.toLowerCase();
+  const match = r => !q || [r.id, r.patient, r.idNumber, r.folderNumber, r.referrer, r.referrerInstitution, r.reason].join(' ').toLowerCase().includes(q);
+  let refs;
+  if (p.tab === 'mine') refs = all.filter(r => r.mine && r.archived === p.arch && match(r)).sort(SORTS.triage);
+  else refs = all.filter(r => match(r) && (!p.status || STATUS_FILTERS[p.status](r)) && (!p.triage || r.triage === p.triage)
+    && (!p.doc || r.assignee === p.doc || r.oncall === p.doc)).sort(SORTS[p.sort]);
+  const searchOld = async e => { e.preventDefault(); if (p.q.length >= 2) setOlder((await api('search', { q: p.q })).refs); };
+  const sel = (key, label, opts) => html`<label class="f mini"><span>${label}</span><select onChange=${e => upd({ [key]: e.target.value })}>
+    ${opts.map(([v, t]) => html`<option value=${v} selected=${p[key] === v}>${t}</option>`)}</select></label>`;
+  const waiting = d.refs.filter(r => STATUS_FILTERS.unreplied(r)).length;
+
   return html`<main>
+    ${seg('tab', [['mine', 'My patients', unread(d.refs.filter(r => r.mine && !r.archived))], ['practice', 'Practice patients', waiting]])}
     <form class="search" onSubmit=${searchOld}>
-      <input type="search" placeholder="Search name, ID, folder no., referrer…" value=${q} onInput=${e => { setQ(e.target.value); setOlder(null); }} />
-      <label class="chk"><input type="checkbox" checked=${mine} onChange=${e => setMine(e.target.checked)} /> Mine</label>
+      <input type="search" placeholder="Search name, ID, folder no., referrer…" value=${p.q} onInput=${e => { upd({ q: e.target.value }); setOlder(null); }} />
     </form>
-    ${q.length >= 2 && !older && html`<button class="link" onClick=${searchOld}>Search all history for "${q}"</button>`}
-    <h3>Awaiting response (${waiting.length})</h3>
-    ${waiting.length ? waiting.map(r => html`<${Item} r=${r} />`) : html`<p class="muted">Nothing waiting.</p>`}
-    <h3>Recent</h3>
-    ${rest.map(r => html`<${Item} r=${r} />`)}
+    ${p.q.length >= 2 && !older && html`<button class="link" onClick=${searchOld}>Search all history for "${p.q}"</button>`}
+    ${p.tab === 'mine' ? seg('arch', [[false, 'Active'], [true, 'Archived']])
+      : html`<div class="filters">
+          ${sel('status', 'Status', [['', 'All'], ['unreplied', 'Unreplied'], ['sent', 'Awaiting outcome'], ['accepted', 'Accepted'], ['advised', 'Management advised']])}
+          ${sel('triage', 'Triage', [['', 'All'], ...TRIAGE.map(c => [c, TRIAGE_INFO[c].label])])}
+          ${sel('doc', 'Doctor', [['', 'Everyone'], ...docs.map(x => [x, x.split(' (')[0]])])}
+          ${sel('sort', 'Sort', [['triage', 'Triage, then oldest'], ['newest', 'Newest first'], ['oldest', 'Oldest first'], ['activity', 'Last activity']])}
+        </div>`}
+    <small class="muted">${refs.length} referral${refs.length === 1 ? '' : 's'}${older ? ' (all history)' : p.tab === 'practice' ? ' (open + last 60 days)' : ''}</small>
+    ${refs.length ? refs.map(r => html`<${Item} r=${r} />`)
+      : html`<p class="muted center">${p.tab === 'mine' ? (p.arch ? 'Nothing archived.' : 'No active referrals you are involved in.') : 'No referrals match.'}</p>`}
   </main>`;
 }
 
@@ -262,7 +299,7 @@ function Att({ f }) {
 
 const TICK = { sent: html`<span class="tick">✓</span>`, delivered: html`<span class="tick">✓✓</span>`, read: html`<span class="tick read">✓✓</span>` };
 
-function Thread({ d, t, setT }) {
+function Thread({ d, t, setT, sync }) {
   const [text, setText] = useState(''), [files, setFiles] = useState([]), [busy, setBusy] = useState(''), [panel, setPanel] = useState('');
   const end = useRef();
   useEffect(() => { end.current && end.current.scrollIntoView(); }, [t && t.msgs.length]);
@@ -282,6 +319,9 @@ function Thread({ d, t, setT }) {
       <a href="#" class="back">‹</a>
       <i class=${'dot ' + r.triage}></i>
       <div class="grow"><b>${r.patientName} ${r.patientSurname}</b><br /><small>${TRIAGE_INFO[r.triage].label} · ${STATUS_LABEL[r.status]} · ${r.id}</small></div>
+      ${(() => { const s = d.refs.find(x => x.id === r.id), on = !(s && s.archived);
+        return html`<button type="button" class="btn alt sm" title=${on ? 'Hide from your active list until there is a new message' : ''}
+          onClick=${async () => { await api('archive', { id: r.id, on }); await sync(true); if (on) go(''); }}>${on ? 'Archive' : 'Unarchive'}</button>`; })()}
     </div>
     ${!staff && r.triage === 'red' && r.status === 'sent' && !r.firstResponseAt && html`<div class="alert"><b>RED referral.</b> Please call if there is no response within 15 minutes:
       ${d.status.oncall ? html` ${d.status.oncall.name} ${tel(d.status.oncall.phone)}` : withTel(d.status.message)}</div>`}
@@ -718,6 +758,157 @@ function OnCall({ d, sync }) {
         </form>`)}
 
     <p class="muted"><small>Rostered doctors go on call automatically at 08:00 (Roster tab in the sheet). Everyone goes off call at 16:00, on weekends and on public holidays.</small></p>
+  </main>`;
+}
+
+// ---------- statistics dashboard (consultants) ----------
+
+const median = a => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+const dur = m => m == null ? '–' : m < 60 ? Math.round(m) + ' min' : m < 2880 ? (m / 60).toFixed(1) + ' h' : (m / 1440).toFixed(1) + ' d';
+const pct = (a, b) => b ? Math.round(100 * a / b) + '%' : '–';
+const TARGET_MIN = { red: 15, orange: 180, yellow: 360, green: null };   // upper end of each triage window
+const tally = (list, key) => {
+  const m = new Map();
+  list.forEach(x => { const k = String((typeof key === 'function' ? key(x) : x[key]) || 'Unknown'); m.set(k, (m.get(k) || 0) + 1); });
+  return [...m].sort((a, b) => b[1] - a[1]);
+};
+const topN = (rows, n) => rows.length <= n ? rows : [...rows.slice(0, n), ['Other (' + (rows.length - n) + ' more)', rows.slice(n).reduce((s, r) => s + r[1], 0)]];
+const monday = t => { const d = new Date(t); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - (d.getDay() + 6) % 7); return d.getTime(); };
+const shortDate = t => new Date(t).toLocaleDateString('en-ZA', { day: 'numeric', month: 'short' });
+const respMin = r => (r.firstResponseAt - r.created) / 60000;
+
+function Bars({ rows, total }) {   // ranked horizontal bars, one hue; value at the tip, share in the tooltip
+  if (!rows.length) return html`<p class="muted">No data.</p>`;
+  const max = Math.max(1, ...rows.map(r => r[1]));
+  return html`<div class="hbars">${rows.map(([k, v]) => html`<div class="hbar" title=${k + ': ' + v + (total ? ' (' + pct(v, total) + ')' : '')}>
+    <span class="hb-label">${k}</span><span class="hb-track"><i style=${{ width: (100 * v / max) + '%' }}></i></span><span class="hb-val">${v}</span></div>`)}</div>`;
+}
+
+function Cols({ rows, every = 1 }) {   // single-series columns; tooltip on each, value on the tallest only
+  if (!rows.length) return html`<p class="muted">No data.</p>`;
+  const max = Math.max(1, ...rows.map(r => r[1]));
+  return html`<div class="cols" role="img" aria-label=${rows.map(r => r[0] + ' ' + r[1]).join(', ')}>${rows.map(([k, v], i) => html`<div class="col" title=${k + ': ' + v}>
+    <span class="col-bar"><i style=${{ height: Math.max(v ? 2 : 0, 100 * v / max) + '%' }}></i></span>
+    <span class="col-k">${i % every ? '' : k}</span></div>`)}</div>
+    <small class="muted">Peak ${max}. Hover or tap a column for its value.</small>`;
+}
+
+const Tile = (label, value, sub) => html`<div class="tile"><small>${label}</small><b>${value}</b>${sub && html`<small class="muted">${sub}</small>`}</div>`;
+
+function Stats() {
+  const [data, setData] = useState(null), [range, setRange] = useState(365), [err, setErr] = useState('');
+  const load = () => { setErr(''); api('stats').then(setData).catch(e => setErr(e.message)); };
+  useEffect(() => { load(); }, []);
+  if (err) return html`<main><div class="alert">${err}</div></main>`;
+  if (!data) return html`<main class="center muted">Loading statistics…</main>`;
+
+  const now = Date.now(), from = range ? now - range * 864e5 : Math.min(now, ...data.refs.map(r => r.created));
+  const R = data.refs.filter(r => r.created >= from);
+  const resp = R.filter(r => r.firstResponseAt);
+  const days = Math.max(1, (now - from) / 864e5);
+  const tri = Object.fromEntries(TRIAGE.map(c => [c, R.filter(r => r.triage === c)]));
+  const inTarget = c => tri[c].filter(r => r.firstResponseAt && TARGET_MIN[c] && respMin(r) <= TARGET_MIN[c]).length;
+  const offline = R.filter(r => /^Nobody/.test(r.oncall || ''));
+  const elsewhere = R.filter(r => r.facility && !/Groote Schuur/.test(r.facility));
+
+  // weekly (last 26 weeks of the range) and monthly volumes, empty periods kept as 0
+  const weeks = [];
+  for (let w = monday(Math.max(from, now - 26 * 7 * 864e5)); w <= now; w += 7 * 864e5) weeks.push([shortDate(w), R.filter(r => r.created >= w && r.created < w + 7 * 864e5).length]);
+  const months = [];
+  for (let d = new Date(from); d <= new Date(now); d = new Date(d.getFullYear(), d.getMonth() + 1, 1)) {
+    const a = new Date(d.getFullYear(), d.getMonth(), 1).getTime(), b = new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime();
+    months.push([new Date(a).toLocaleDateString('en-ZA', { month: 'short', year: '2-digit' }), R.filter(r => r.created >= a && r.created < b).length]);
+  }
+  const hours = Array.from({ length: 24 }, (_, h) => [String(h).padStart(2, '0'), R.filter(r => new Date(r.created).getHours() === h).length]);
+  const dows = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((n, i) => [n, R.filter(r => (new Date(r.created).getDay() + 6) % 7 === i).length]);
+
+  // on-call performance: grouped by who was on call when the referral arrived
+  const oncall = tally(R, 'oncall').map(([name]) => {
+    const g = R.filter(r => (r.oncall || 'Unknown') === name), gr = g.filter(r => r.firstResponseAt), red = g.filter(r => r.triage === 'red');
+    return { name, n: g.length, resp: gr.length, med: median(gr.map(respMin)), red: red.length, redOk: red.filter(r => r.firstResponseAt && respMin(r) <= 15).length };
+  });
+  const answered = tally(R.filter(r => r.assignee), 'assignee').map(([name, n]) => ({
+    name, n, acc: R.filter(r => r.assignee === name && r.status === 'accepted').length, adv: R.filter(r => r.assignee === name && r.status === 'advised').length
+  }));
+  const L = data.log.filter(l => l.ts >= from);
+  const forced = L.filter(l => l.action === 'force offline');
+
+  return html`<main class="stats">
+    <div class="row"><h2>Statistics</h2><button type="button" class="link" onClick=${load}>Refresh</button></div>
+    <div class="seg">${[[30, '30 days'], [90, '90 days'], [365, '12 months'], [0, 'All time']].map(([v, t]) =>
+      html`<button type="button" class=${range === v ? 'on' : ''} onClick=${() => setRange(v)}>${t}</button>`)}</div>
+
+    <div class="tiles">
+      ${Tile('Referrals', R.length, (R.length / days * 7).toFixed(1) + ' per week')}
+      ${Tile('Awaiting outcome now', data.refs.filter(r => r.status === 'sent').length, data.refs.filter(r => r.status === 'sent' && !r.firstResponseAt).length + ' unreplied')}
+      ${Tile('Responded', pct(resp.length, R.length), resp.length + ' of ' + R.length)}
+      ${Tile('Median first response', dur(median(resp.map(respMin))))}
+      ${Tile('RED answered ≤ 15 min', pct(inTarget('red'), tri.red.length), inTarget('red') + ' of ' + tri.red.length)}
+      ${Tile('Sent while offline', offline.length, pct(offline.length, R.length) + ' (24 h drafts)')}
+    </div>
+
+    <section class="card"><h3>Triage</h3>
+      <div class="segbar">${TRIAGE.map(c => tri[c].length ? html`<i class=${c} style=${{ flex: tri[c].length }} title=${TRIAGE_INFO[c].label + ': ' + tri[c].length}></i>` : '')}</div>
+      <div class="legend">${TRIAGE.map(c => html`<span><i class=${'dot ' + c}></i>${TRIAGE_INFO[c].label} ${tri[c].length} (${pct(tri[c].length, R.length)})</span>`)}</div>
+    </section>
+
+    <section class="card"><h3>Response time by triage</h3>
+      <table><thead><tr><th>Triage</th><th>n</th><th>Responded</th><th>Median</th><th>Within target</th></tr></thead><tbody>
+        ${TRIAGE.map(c => { const g = tri[c].filter(r => r.firstResponseAt); return html`<tr><td><i class=${'dot ' + c}></i> ${TRIAGE_INFO[c].label}</td><td>${tri[c].length}</td>
+          <td>${pct(g.length, tri[c].length)}</td><td>${dur(median(g.map(respMin)))}</td>
+          <td>${TARGET_MIN[c] ? pct(inTarget(c), tri[c].length) + ' (≤ ' + dur(TARGET_MIN[c]) + ')' : 'routine'}</td></tr>`; })}
+      </tbody></table>
+    </section>
+
+    <section class="card"><h3>Referrals per week</h3><${Cols} rows=${weeks} every=${Math.ceil(weeks.length / 6)} /></section>
+    ${months.length > 1 && html`<section class="card"><h3>Referrals per month</h3><${Cols} rows=${months} every=${Math.ceil(months.length / 8)} /></section>`}
+
+    <section class="card"><h3>On-call doctors</h3><small class="muted">Grouped by who was on call when the referral arrived.</small>
+      <table><thead><tr><th>On call</th><th>Received</th><th>Responded</th><th>Median response</th><th>RED ≤ 15 min</th></tr></thead><tbody>
+        ${oncall.map(o => html`<tr><td>${o.name.split(' (')[0]}</td><td>${o.n}</td><td>${pct(o.resp, o.n)}</td><td>${dur(o.med)}</td><td>${o.red ? o.redOk + '/' + o.red : '–'}</td></tr>`)}
+      </tbody></table>
+    </section>
+
+    <section class="card"><h3>Outcomes given</h3>
+      <div class="tiles">
+        ${Tile('Accepted', R.filter(r => r.status === 'accepted').length, pct(R.filter(r => r.status === 'accepted').length, R.length))}
+        ${Tile('Management advised', R.filter(r => r.status === 'advised').length, pct(R.filter(r => r.status === 'advised').length, R.length))}
+        ${Tile('Median to acceptance', dur(median(R.filter(r => r.acceptedAt).map(r => (r.acceptedAt - r.created) / 60000))))}
+      </div>
+      <table><thead><tr><th>Doctor</th><th>Outcomes</th><th>Accepted</th><th>Advised</th></tr></thead><tbody>
+        ${answered.map(a => html`<tr><td>${a.name.split(' (')[0]}</td><td>${a.n}</td><td>${a.acc}</td><td>${a.adv}</td></tr>`)}
+      </tbody></table>
+      <h4>Clinics booked</h4><${Bars} rows=${topN(tally(R.filter(r => r.clinic), 'clinic'), 10)} />
+    </section>
+
+    <section class="card"><h3>Referring facility</h3><${Bars} rows=${topN(tally(R, 'institution'), 15)} total=${R.length} /></section>
+    <section class="card"><h3>Referrer profession</h3><${Bars} rows=${tally(R, 'profession')} total=${R.length} /></section>
+    <section class="card"><h3>Top diagnoses</h3><${Bars} rows=${topN(tally(R, 'reason'), 15)} total=${R.length} /></section>
+    <section class="card"><h3>Drainage (referral path)</h3>
+      <small class="muted">${elsewhere.length} referral${elsewhere.length === 1 ? '' : 's'} (${pct(elsewhere.length, R.length)}) from areas that don't drain to Groote Schuur.</small>
+      <${Bars} rows=${topN(tally(R, 'facility'), 10)} total=${R.length} /></section>
+    <section class="card"><h3>Top suburbs</h3><${Bars} rows=${topN(tally(R, 'suburb'), 15)} total=${R.length} /></section>
+
+    <section class="card"><h3>Time of day</h3><${Cols} rows=${hours} every=${3} /></section>
+    <section class="card"><h3>Day of week</h3><${Cols} rows=${dows} /></section>
+
+    <section class="card"><h3>Service</h3>
+      <div class="tiles">
+        ${Tile('Forced offline', forced.length)}
+        ${Tile('Handovers', L.filter(l => l.action === 'handover').length)}
+        ${Tile('VA by EyeLink test', pct(R.filter(r => r.vaTest).length, R.length))}
+      </div>
+      ${forced.length > 0 && html`<h4>Recent offline reasons</h4><ul>${forced.slice(-8).reverse().map(l => html`<li><small>${fmt(l.ts)} · ${l.by.split(' (')[0]}: ${l.reason}</small></li>`)}</ul>`}
+    </section>
+
+    <section class="card"><h3>Users</h3>
+      <div class="tiles">
+        ${Tile('Referrers', data.users.filter(u => u.role === 'referrer').length)}
+        ${Object.keys(ROLES).map(k => Tile(ROLES[k] + 's', data.users.filter(u => u.role === k).length))}
+      </div>
+      <h4>Referrers by profession</h4><${Bars} rows=${tally(data.users.filter(u => u.role === 'referrer'), 'profession')} />
+    </section>
+    <p class="muted"><small>The full data is in the Google Sheet (Referrals tab): File > Download > Microsoft Excel for your own analysis.</small></p>
   </main>`;
 }
 

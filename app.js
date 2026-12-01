@@ -561,10 +561,26 @@ function screenPxPerMm() {
   return 96 / 25.4;   // computer: nominal CSS pixel, monitors vary
 }
 
+// Optional ruler check: a correction saved on this phone overrides the estimate (until the screen/zoom changes).
+const PXMM_KEY = 'eyelink-pxmm', screenSig = () => screen.width + 'x' + screen.height + '@' + devicePixelRatio;
+const savedPxPerMm = () => { try { const c = JSON.parse(localStorage.getItem(PXMM_KEY)); return c && c.sig === screenSig() ? c.v : null; } catch (e) { return null; } };
+
+function Ruler({ pxmm }) {   // 5 cm with mm ticks, numbered every cm
+  const w = 50 * pxmm, ticks = [];
+  for (let mm = 0; mm <= 50; mm++) ticks.push(html`<line x1=${mm * pxmm} x2=${mm * pxmm} y1="0" y2=${mm % 10 ? (mm % 5 ? 8 : 13) : 20} stroke="#000" stroke-width="1" />`);
+  return html`<svg class="ruler" width=${w + 16} height="36" viewBox=${'-8 0 ' + (w + 16) + ' 36'} aria-label="5 centimetre ruler">
+    <line x1="0" x2=${w} y1="0.5" y2="0.5" stroke="#000" stroke-width="1" />${ticks}
+    ${[0, 1, 2, 3, 4, 5].map(c => html`<text x=${c * 10 * pxmm} y="33" font-size="11" text-anchor="middle">${c}</text>`)}
+  </svg>`;
+}
+
 function VATest({ eye, onDone, onClose }) {
   const [phase, setPhase] = useState('setup');
   const [s, setS] = useState(VA_START);
   const [dir, setDir] = useState(0);   // 0 right, 1 down, 2 left, 3 up
+  const [pxmm, setPxmm] = useState(() => savedPxPerMm() || screenPxPerMm()), checked = !!savedPxPerMm();
+  const adjust = f => { const v = pxmm * f; try { localStorage.setItem(PXMM_KEY, JSON.stringify({ sig: screenSig(), v })); } catch (e) {} setPxmm(v); };
+  const autoSize = () => { try { localStorage.removeItem(PXMM_KEY); } catch (e) {} setPxmm(screenPxPerMm()); };
   const name = eye === 'R' ? 'RIGHT' : 'LEFT', other = eye === 'R' ? 'LEFT' : 'RIGHT';
   const newDir = prev => { let x; do x = Math.floor(Math.random() * 4); while (x === prev); return x; };
   const phone = /iPhone|iPod|Android/.test(navigator.userAgent);
@@ -591,11 +607,21 @@ function VATest({ eye, onDone, onClose }) {
       <li>The patient says or points which way the <b>bars of the E</b> point. The correct answer is shown small above the buttons: tap <b>Yes</b> if they were right, <b>No</b> if wrong or they can't see it.</li>
       <li>After a No, EyeLink shows a bigger letter, then the same size again, before deciding the VA.</li>
     </ol>
+    <details class="howto"><summary>Check the screen size with a ruler (optional)</summary>
+      <p>Hold a ruler against the screen. This <b>must measure exactly 5 cm</b> for the letters to be the right size.</p>
+      <${Ruler} pxmm=${pxmm} />
+      <div class="row">
+        <button type="button" class="btn alt sm" onClick=${() => adjust(0.99)}>− Shorter</button>
+        <small>${checked ? '✓ Set for this phone' : 'Automatic size'}</small>
+        <button type="button" class="btn alt sm" onClick=${() => adjust(1.01)}>Longer +</button>
+      </div>
+      ${checked && html`<button type="button" class="link" onClick=${autoSize}>Back to automatic size</button>`}
+    </details>
     <button type="button" class="btn big" onClick=${begin}>Start test</button>
   </div>`;
 
   if (phase === 'test') {
-    const px = eHeightMm(SNELLEN[s.line], VA_DIST_MM) * screenPxPerMm();
+    const px = eHeightMm(SNELLEN[s.line], VA_DIST_MM) * pxmm;
     return html`<div class="vat test">
       <small class="vat-cap">${name} eye · 6/${SNELLEN[s.line]}</small>
       <button type="button" class="link vat-close" onClick=${() => setPhase('setup')}>Stop</button>
@@ -618,7 +644,7 @@ function VATest({ eye, onDone, onClose }) {
   return html`<div class="vat">${close}
     ${s.best ? html`<h3>${name} eye: 6/${s.best}</h3>
         <p class="muted">Smallest size read at 2 m, confirmed after any miss.</p>
-        <button type="button" class="btn big" onClick=${() => onDone('6/' + s.best, 'EyeLink screen test (tumbling E, 2 m)')}>Use 6/${s.best}</button>`
+        <button type="button" class="btn big" onClick=${() => onDone('6/' + s.best, 'EyeLink screen test (tumbling E, 2 m' + (checked ? ', screen checked with ruler' : '') + ')')}>Use 6/${s.best}</button>`
       : html`<h3>${name} eye: could not read 6/60</h3>
         <p>Test by hand and choose the result:</p>
         <div class="atts">${hand.map(x => html`<button type="button" class="btn alt sm" onClick=${() => onDone(x, 'Below 6/60 on EyeLink screen test; ' + x + ' tested by hand')}>${x}</button>`)}</div>`}

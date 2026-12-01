@@ -108,3 +108,4 @@ dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margi
 .seg button { flex: 1; border: 0; background: none; padding: 8px; border-radius: 8px; font: inherit; font-size: 14px; cursor: pointer; }
 .seg button.on { background: #fff; font-weight: 600; }
 .status.ok { border-left: 6px solid var(--green); } .status.off { border-left: 6px solid #78838f; }
+.ruler { display: block; margin: 8px 0; }

@@ -222,4 +222,36 @@ assert(ok('sync', { token: reg, v: s.v }).same);
 ok('logout', { token: reg });
 fails('sync', { token: reg }, /AUTH/);
 
+// pre-approved list: cell + surname match = active straight away, with the list's role
+gas.sheets.Invites.appendRow(['0710000001', 'Testreg', 'registrar', '']);
+gas.sheets.Invites.appendRow(['710000002', 'Testmo', 'mo', '']);   // Sheets dropped the leading 0
+const alSignup = { name: 'A', surname: 'testreg', email: 'al@example.com', phone: '071 000 0001', password: 'password9', staffRole: 'consultant' };
+assert(ok('signup', { ...alSignup, surname: 'Smith', email: 'impostor@example.com' }).pending, 'right cell, wrong surname: normal approval');
+const al = ok('signup', alSignup).token;
+assert(al, 'pre-approved registrar logged straight in');
+let alUser = rows('Users').find(x => x.email === 'al@example.com');
+assert.strictEqual(alUser.role, 'registrar', 'role comes from the list, not the form');
+assert(rows('Invites')[0].usedBy === alUser.id && rows('Log').some(l => l.action === 'auto-approved'));
+assert(ok('signup', { name: 'D', surname: 'Testmo', email: 'dh@example.com', phone: '0710000002', password: 'password9', institution: 'x', profession: 'y' }).token, 'works from the referrer tab too');
+assert.strictEqual(rows('Users').find(x => x.email === 'dh@example.com').role, 'mo');
+assert(ok('signup', { ...alSignup, email: 'al2@example.com' }).pending, 'a used invite cannot be used again');
+const pend2 = ok('pendingUsers', { token: owner });
+assert(pend2.waiting.length === 0 && pend2.staff.some(x => x.email === 'al@example.com' && x.approvedBy === 'Pre-approved list'));
+
+// recovery by cell number: login, emailed code, consultant-phoned code
+assert(ok('login', { email: '071 000 0001', password: 'password9' }).token, 'log in with cell number');
+ok('requestReset', { email: '0710000001' });
+assert.strictEqual(gas.outbox.at(-1).to, 'al@example.com', 'reset code goes to the email on that cell number');
+fails('recoveryCode', { token: al, id: alUser.id }, /Consultants only/);
+const rc = ok('recoveryCode', { token: owner, id: alUser.id });
+assert(/^\d{6}$/.test(rc.code) && rc.phone === '+27710000001');
+assert(ok('resetPassword', { email: '0710000001', code: rc.code, password: 'newpass99' }).token, 'reset with the phoned code');
+assert(ok('login', { email: 'al@example.com', password: 'newpass99' }).token);
+
+// remove access
+fails('revoke', { token: owner, id: rows('Users').find(x => x.email === 'owner@example.com').id }, /own access/);
+ok('revoke', { token: owner, id: alUser.id });
+fails('sync', { token: al }, /AUTH/);
+fails('login', { email: 'al@example.com', password: 'newpass99' }, /not active/);
+
 console.log('e2e passed');

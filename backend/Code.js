@@ -13,7 +13,8 @@ var TABS = {
   Drafts: ['userId', 'startedAt', 'updated', 'json'],
   Log: ['ts', 'action', 'byId', 'by', 'target', 'reason'],
   Roster: ['date', 'email'],
-  Settings: ['key', 'value']
+  Settings: ['key', 'value'],
+  Invites: ['phone', 'surname', 'role', 'usedBy']   // pre-approved staff: matching cell + surname at sign-up = active straight away
 };
 var DATA_COLS = TABS.Referrals.indexOf('img1');   // referral columns before the in-cell images
 var RED_MS = 15 * 60 * 1000;
@@ -49,7 +50,8 @@ var PUBLIC = {
   signup: function (r) {
     var email = normEmail_(r.email), phone = normPhone(r.phone), staff = !!r.staffRole;
     var owner = !!email && email === normEmail_(prop_('OWNER_EMAIL'));
-    need_(r, ['name', 'surname', 'password'].concat(staff || owner ? [] : ['institution', 'profession']));
+    var inv = owner || !phone ? null : findInvite_(phone, r.surname);
+    need_(r, ['name', 'surname', 'password'].concat(staff || owner || inv ? [] : ['institution', 'profession']));
     if (!email) throw new Error('Enter a valid email address');
     if (!phone) throw new Error('Enter a valid cell number');
     if (String(r.password).length < 8) throw new Error('Password must be at least 8 characters');
@@ -58,16 +60,23 @@ var PUBLIC = {
     var u = {
       id: 'U' + Utilities.getUuid().slice(0, 8), created: new Date(), email: email, salt: salt, hash: pwHash_(r.password, salt),
       name: clean_(r.name), surname: clean_(r.surname),
-      role: owner ? 'consultant' : staff ? r.staffRole : 'referrer',
-      status: owner || !staff ? 'active' : 'pending',
+      role: owner ? 'consultant' : inv ? (ROLES[inv.role] ? inv.role : 'registrar') : staff ? r.staffRole : 'referrer',
+      status: owner || inv || !staff ? 'active' : 'pending',
       phone: phone,
-      institution: owner || staff ? 'GSH Ophthalmology' : clean_(r.institution),
-      profession: owner || staff ? '' : clean_(r.profession),
+      institution: owner || staff || inv ? 'GSH Ophthalmology' : clean_(r.institution),
+      profession: owner || staff || inv ? '' : clean_(r.profession),
+      approvedBy: inv ? 'Pre-approved list' : '',
       hpcsa: clean_(r.hpcsa), degree: clean_(r.degree), pushTokens: '[]'
     };
     return locked_(function () {
       if (find_('Users', 'email', email)) throw new Error('An account with this email already exists. Log in or reset your password.');
       append_('Users', u);
+      if (inv) {
+        set_('Invites', inv._row, { usedBy: u.id });
+        log_('auto-approved', u, null, 'Pre-approved list (' + inv.surname + ')');
+        push_(consultants_(), 'New staff account', displayName(u) + ' joined from the pre-approved list. Remove access if this is not them.', '');
+        bump_();
+      }
       if (u.status === 'pending') {
         log_('signup', u, null, ROLES[u.role]);
         push_(consultants_(), 'Account approval needed', displayName(u) + ' asked for a staff account', '');
@@ -79,12 +88,12 @@ var PUBLIC = {
   },
 
   login: function (r) {
-    var email = normEmail_(r.email), c = cache_(), k = 'fail:' + email, fails = +(c.get(k) || 0);
+    var email = loginEmail_(r.email), c = cache_(), k = 'fail:' + email, fails = +(c.get(k) || 0);
     if (fails >= 10) throw new Error('Too many attempts. Wait 15 minutes or reset your password.');
     var u = email && find_('Users', 'email', email);
     if (!u || pwHash_(String(r.password || ''), u.salt) !== u.hash) {
       c.put(k, String(fails + 1), 900);
-      throw new Error('Wrong email or password');
+      throw new Error('Wrong email/cell number or password');
     }
     if (u.status === 'pending') return { pending: true };
     if (u.status !== 'active') throw new Error('This account is not active. Contact GSH Ophthalmology.');
@@ -92,19 +101,17 @@ var PUBLIC = {
   },
 
   requestReset: function (r) {
-    var email = normEmail_(r.email), c = cache_(), k = 'otpsent:' + email, n = +(c.get(k) || 0);
+    var email = loginEmail_(r.email), c = cache_(), k = 'otpsent:' + email, n = +(c.get(k) || 0);
     if (!email || n >= 3) return { ok: true };            // same answer either way: don't reveal who has accounts
     c.put(k, String(n + 1), 900);
     if (!find_('Users', 'email', email)) return { ok: true };
-    var code = String(parseInt(Utilities.getUuid().replace(/-/g, '').slice(0, 12), 16) % 1000000).padStart(6, '0');
-    c.put('otp:' + email, sha_(code), 900);
-    c.remove('otptry:' + email);
+    var code = resetCode_(email, 900);
     MailApp.sendEmail(email, 'EyeLink GSH password reset code', 'Your EyeLink GSH reset code is ' + code + '\n\nIt expires in 15 minutes. If you did not ask for this, ignore this email.');
     return { ok: true };
   },
 
   resetPassword: function (r) {
-    var email = normEmail_(r.email), c = cache_(), tk = 'otptry:' + email, tries = +(c.get(tk) || 0);
+    var email = loginEmail_(r.email), c = cache_(), tk = 'otptry:' + email, tries = +(c.get(tk) || 0);
     var want = c.get('otp:' + email);
     if (!want || tries >= 5) throw new Error('Code expired. Request a new one.');
     if (sha_(String(r.code || '').trim()) !== want) { c.put(tk, String(tries + 1), 900); throw new Error('Wrong code'); }
@@ -388,7 +395,35 @@ var AUTHED = {
   // ----- account approval (consultants) -----
   pendingUsers: function (r, u) {
     consultantOnly_(u);
-    return { users: read_('Users').filter(function (x) { return x.status === 'pending'; }).map(pub_) };
+    var users = read_('Users');
+    return {
+      users: users.filter(function (x) { return x.status === 'pending'; }).map(pub_),
+      waiting: read_('Invites').filter(function (x) { return !x.usedBy; }).map(function (x) { return { surname: String(x.surname), role: x.role, phone: invitePhone_(x.phone) }; }),
+      staff: users.filter(function (x) { return x.status === 'active' && x.role !== 'referrer'; })
+        .map(function (x) { var p = pub_(x); p.approvedBy = x.approvedBy; return p; })
+    };
+  },
+
+  // the consultant phones the person on their listed cell and reads them this code (no SMS needed)
+  recoveryCode: function (r, u) {
+    consultantOnly_(u);
+    var t = find_('Users', 'id', r.id);
+    if (!t || t.status !== 'active') throw new Error('Account not found');
+    log_('recovery code', u, t, 'Given by phone');
+    return { code: resetCode_(t.email, 1800), phone: t.phone, name: displayName(t) };
+  },
+
+  revoke: function (r, u) {
+    consultantOnly_(u);
+    var t = find_('Users', 'id', r.id);
+    if (!t || t.status !== 'active') throw new Error('Account not found');
+    if (t.id === u.id) throw new Error("You can't remove your own access");
+    set_('Users', t._row, { status: 'revoked' });
+    cache_().remove('u:' + t.id);
+    if (prop_('oncallId') === t.id) { PropertiesService.getScriptProperties().deleteProperty('oncallId'); statusChanged_(); }
+    log_('remove access', u, t, '');
+    bump_();
+    return { ok: true };
   },
 
   approve: function (r, u) {
@@ -709,6 +744,32 @@ function auth_(token) {
   return u;
 }
 
+// login / reset by email or by the account's cell number
+function loginEmail_(v) {
+  var e = normEmail_(v);
+  if (e) return e;
+  var p = normPhone(v);
+  if (!p) return '';
+  // a cell number can sit on more than one account (e.g. an unapproved look-alike sign-up): the active one wins
+  var us = read_('Users').filter(function (x) { return x.phone === p; }).sort(function (a, b) { return (b.status === 'active') - (a.status === 'active'); });
+  return us.length ? us[0].email : '';
+}
+
+function resetCode_(email, ttl) {
+  var code = String(parseInt(Utilities.getUuid().replace(/-/g, '').slice(0, 12), 16) % 1000000).padStart(6, '0');
+  cache_().put('otp:' + email, sha_(code), ttl);
+  cache_().remove('otptry:' + email);
+  return code;
+}
+
+// Invites sheet: phones may have been typed (0712..., 712... after Sheets drops the 0, +27...)
+function invitePhone_(v) { var s = String(v == null ? '' : v).replace(/[\s()-]/g, ''); return normPhone(/^\d{9}$/.test(s) ? '0' + s : s); }
+
+function findInvite_(phone, surname) {
+  var key = function (x) { return String(x || '').toLowerCase().replace(/[^a-z]/g, ''); }, sn = key(surname);
+  return read_('Invites').filter(function (x) { return !x.usedBy && invitePhone_(x.phone) === phone && key(x.surname) === sn; })[0] || null;
+}
+
 function session_(u) {
   var t = Utilities.getUuid() + Utilities.getUuid();
   append_('Sessions', { tokenHash: sha_(t), userId: u.id, expires: new Date(Date.now() + 30 * 864e5) });
@@ -845,7 +906,8 @@ function ensureHeaders_() {
   var ss = SpreadsheetApp.getActive();
   Object.keys(TABS).forEach(function (n) {
     var s = ss.getSheetByName(n), want = TABS[n];
-    if (!s || s.getLastRow() === 0) return;
+    if (!s) { s = ss.insertSheet(n); s.appendRow(want); s.setFrozenRows(1); s.getRange(1, 1, 1, want.length).setFontWeight('bold'); return; }
+    if (s.getLastRow() === 0) return;
     var have = s.getRange(1, 1, 1, Math.max(s.getLastColumn(), 1)).getValues()[0].filter(String);
     if (have.slice(0, want.length).join() === want.join()) return;
     if (s.getLastRow() <= 1 || want.slice(0, have.length).join() === have.join()) s.getRange(1, 1, 1, want.length).setValues([want]).setFontWeight('bold');

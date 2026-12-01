@@ -914,19 +914,41 @@ function Stats() {
 
 // ---------- approvals (consultants) ----------
 
-function Approvals({ sync }) {
-  const [users, setUsers] = useState(null);
-  const load = () => api('pendingUsers').then(r => setUsers(r.users)).catch(e => alert(e.message));
+function Approvals({ d, sync }) {
+  const [data, setData] = useState(null), [open, setOpen] = useState(false);
+  const load = () => api('pendingUsers').then(setData).catch(e => alert(e.message));
   useEffect(() => { load(); }, []);
-  const act = async (action, data) => { try { await api(action, data); load(); sync(true); } catch (e) { alert(e.message); } };
-  if (!users) return html`<main class="center muted">Loading…</main>`;
-  return html`<main><h2>Staff accounts awaiting approval</h2>
-    ${!users.length && html`<p class="muted">None.</p>`}
-    ${users.map(u => html`<form class="card" onSubmit=${e => { e.preventDefault(); act('approve', { id: u.id, role: e.target.role.value }); }}>
+  const act = async (action, args) => { try { await api(action, args); load(); sync(true); } catch (e) { alert(e.message); } };
+  const recovery = async u => {
+    try {
+      const r = await api('recoveryCode', { id: u.id });
+      alert('Phone ' + r.name + ' on ' + r.phone + ' and give them this code: ' + r.code +
+        '\n\nThey tap "Forgot password?", enter their cell number, then this code and a new password. It works for 30 minutes.');
+    } catch (e) { alert(e.message); }
+  };
+  if (!data) return html`<main class="center muted">Loading…</main>`;
+  return html`<main>
+    <h2>Awaiting approval</h2>
+    ${!data.users.length && html`<p class="muted">None.</p>`}
+    ${data.users.map(u => html`<form class="card" onSubmit=${e => { e.preventDefault(); act('approve', { id: u.id, role: e.target.role.value }); }}>
       <b>${u.first} ${u.surname}</b><br /><small>${u.email} · ${tel(u.phone)}</small>
       <label class="f"><span>Role</span><select name="role">${Object.keys(ROLES).map(k => html`<option value=${k} selected=${k === u.role}>${ROLES[k]}</option>`)}</select></label>
       <div class="row"><button class="btn">Approve</button><button type="button" class="btn alt" onClick=${() => confirm('Reject ' + u.first + '?') && act('reject', { id: u.id })}>Reject</button></div>
     </form>`)}
+
+    <h2>Pre-approved, not signed up yet (${data.waiting.length})</h2>
+    <p class="muted"><small>They're approved automatically when they sign up with this cell number and surname. Edit the list in the Sheet's Invites tab.</small></p>
+    ${data.waiting.map(w => html`<div class="row card"><span><b>${w.surname}</b> · ${ROLES[w.role] || w.role}</span>${tel(w.phone)}</div>`)}
+
+    <h2>Staff with access (${data.staff.length})</h2>
+    <button type="button" class="link" onClick=${() => setOpen(!open)}>${open ? 'Hide' : 'Show'} staff, recovery codes and remove access</button>
+    ${open && data.staff.map(u => html`<div class="card">
+      <b>${u.name}</b><br /><small>${u.email} · ${tel(u.phone)}${u.approvedBy ? ' · approved by ' + u.approvedBy : ''}</small>
+      ${u.id !== d.me.id && html`<div class="row">
+        <button type="button" class="btn alt sm" onClick=${() => recovery(u)}>Recovery code</button>
+        <button type="button" class="btn alt sm" onClick=${() => confirm('Remove EyeLink access for ' + u.name + '?') && act('revoke', { id: u.id })}>Remove access</button>
+      </div>`}
+    </div>`)}
   </main>`;
 }
 
@@ -972,7 +994,7 @@ function Auth({ onToken }) {
     ${mode === 'pending' ? html`<div class="card"><b>Account awaiting approval</b><p>A GSH Ophthalmology consultant needs to approve your staff account. You'll get an email when it's approved.</p>
         <button class="link" onClick=${() => setMode('login')}>Back to log in</button></div>`
     : mode === 'login' ? html`<form class="card" onSubmit=${submit(async f => done(await api('login', f)))}>
-        ${field('Email', 'email', { type: 'email', required: true, autocomplete: 'username' })}
+        ${field('Email or cell number', 'email', { required: true, autocomplete: 'username', autocapitalize: 'off' })}
         ${field('Password', 'password', { type: 'password', required: true, autocomplete: 'current-password' })}
         <button class="btn big" disabled=${busy}>Log in</button>
         <div class="row"><button type="button" class="link" onClick=${() => setMode('signup')}>Create account</button>
@@ -999,10 +1021,10 @@ function Auth({ onToken }) {
         <button type="button" class="link" onClick=${() => setMode('login')}>I already have an account</button>
       </form>`
     : html`<form class="card" onSubmit=${submit(async f => {
-          if (!resetEmail) { await api('requestReset', f); setResetEmail(f.email); setMsg('If that email has an account, a 6-digit code is on its way.'); }
+          if (!resetEmail) { await api('requestReset', f); setResetEmail(f.email); setMsg('If that matches an account, a 6-digit code has been emailed to it. Lost access to that email? Ask a GSH consultant to phone you a recovery code.'); }
           else done(await api('resetPassword', { ...f, email: resetEmail }));
         })}>
-        ${!resetEmail ? field('Email', 'email', { type: 'email', required: true })
+        ${!resetEmail ? field('Email or cell number', 'email', { required: true, autocapitalize: 'off' })
           : html`${field('6-digit code from your email', 'code', { inputmode: 'numeric', required: true, maxlength: 6 })}
             ${field('New password', 'password', { type: 'password', required: true, minlength: 8, autocomplete: 'new-password' })}`}
         <button class="btn big" disabled=${busy}>${resetEmail ? 'Set new password' : 'Email me a code'}</button>

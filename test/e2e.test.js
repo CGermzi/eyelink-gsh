@@ -318,9 +318,11 @@ assert.strictEqual(rt.msgs.length, prior.length + 1, 'retry did not save a secon
 assert.strictEqual(ok('sendMessage', { token: owner, id: refId, text: 'x', replyTo: '=HACK()' }).msgs.at(-1).replyTo, '', 'bad reply id dropped');
 fails('accept', { token: owner, id: refId, apptDate: '2000-01-01', clinic: 'Retina' }, /in the past/);
 
-// sessions slide: still logged in after 100 days, and the expiry moves forward on use
-clock.now += 100 * 864e5; ctx.cache_().remove('s:' + ctx.sha_(owner));
+// sessions slide: still logged in after 20 days, and the expiry moves forward on use
+clock.now += 20 * 864e5; ctx.cache_().remove('s:' + ctx.sha_(owner));
 ok('sync', { token: owner });
-assert(rows('Sessions').find(x => x.tokenHash === ctx.sha_(owner)).expires > clock.now + 170 * 864e5, 'session renewed');
+assert(rows('Sessions').find(x => x.tokenHash === ctx.sha_(owner)).expires > clock.now + 24 * 864e5, 'session renewed');
+clock.now += 26 * 864e5; ctx.cache_().remove('s:' + ctx.sha_(owner));
+fails('sync', { token: owner }, /AUTH/);   // 26 days unused: logged out
 
 console.log('e2e passed');

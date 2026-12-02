@@ -152,3 +152,9 @@ dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margi
 .avatar { border-radius: 50%; object-fit: cover; flex: none; display: inline-flex; }
 .avatar.initials { align-items: center; justify-content: center; background: var(--blue); color: #fff; font-weight: 700; }
 .profile { display: flex; gap: 14px; align-items: center; } .profile h2 { margin: 0 0 2px; }
+
+.swipe { position: relative; margin: 8px 0; touch-action: pan-y; }
+.swipe::before { content: attr(data-label); position: absolute; inset: 0; border-radius: 12px; background: var(--accent); color: #fff; font-weight: 600;
+  display: flex; align-items: center; justify-content: flex-end; padding-right: 18px; }
+.swipe .item { position: relative; margin: 0; transition: transform .2s; }
+.people .row { padding: 4px 0; } .people form { margin-top: 10px; } .people select { min-width: 0; }

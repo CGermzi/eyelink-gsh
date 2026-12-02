@@ -318,6 +318,28 @@ assert.strictEqual(rt.msgs.length, prior.length + 1, 'retry did not save a secon
 assert.strictEqual(ok('sendMessage', { token: owner, id: refId, text: 'x', replyTo: '=HACK()' }).msgs.at(-1).replyTo, '', 'bad reply id dropped');
 fails('accept', { token: owner, id: refId, apptDate: '2000-01-01', clinic: 'Retina' }, /in the past/);
 
+// hand over, add people, leave: each one is noted in the chat
+const reg2 = ok('login', { email: 'reg@example.com', password: 'password3' }).token, mo2 = ok('login', { email: 'mo@example.com', password: 'password4' }).token;
+const regId = staff.find(x => x.role === 'registrar').id, inChat = (th, id) => th.members.some(m => m.id === id);
+fails('handOver', { token: optTok, id: refId, toId: moId }, /Only the GSH doctor/);
+fails('handOver', { token: owner, id: refId, toId: regId }, /already has this referral/);
+let th = ok('handOver', { token: reg2, id: refId, toId: moId, rid: 'h1' });
+assert.strictEqual(th.ref.assigneeId, moId);
+assert(th.msgs.at(-1).kind === 'member' && /handed this referral over to Mo/.test(th.msgs.at(-1).text));
+assert(!inChat(th, regId), 'handing over takes you out of the chat');
+assert.strictEqual(ok('handOver', { token: reg2, id: refId, toId: moId, rid: 'h1' }).msgs.length, th.msgs.length, 'retried hand over saved once');
+fails('leave', { token: mo2, id: refId }, /Hand it over/);
+fails('leave', { token: optTok, id: refId }, /stay in the chat/);
+fails('addPeople', { token: optTok, id: refId, toId: regId }, /Only GSH staff/);
+th = ok('addPeople', { token: mo2, id: refId, toId: regId });
+assert(inChat(th, regId) && /added Reg .* to the chat/.test(th.msgs.at(-1).text));
+fails('addPeople', { token: mo2, id: refId, toId: regId }, /already in this chat/);
+assert(ok('sync', { token: reg2 }).refs.find(r => r.id === refId).mine, 'added person sees it under My patients');
+th = ok('leave', { token: reg2, id: refId });
+assert(!inChat(th, regId) && /left the chat/.test(th.msgs.at(-1).text));
+assert(!ok('sync', { token: reg2 }).refs.find(r => r.id === refId).mine, 'gone from My patients after leaving');
+assert(ok('open', { token: optTok, id: refId }).msgs.some(m => /left the chat/.test(m.text)), 'referrer sees who joined and left');
+
 // sessions slide: still logged in after 20 days, and the expiry moves forward on use
 clock.now += 20 * 864e5; ctx.cache_().remove('s:' + ctx.sha_(owner));
 ok('sync', { token: owner });

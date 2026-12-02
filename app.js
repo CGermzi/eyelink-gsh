@@ -202,8 +202,9 @@ function Header({ d, hash }) {
 
 // ---------- referral lists ----------
 
-function Item({ r }) {
-  return html`<a class=${'item' + (isEsc(r) ? ' esc' : '')} href=${'#/r/' + r.id}>
+function Item({ r, onSwipe }) {
+  const [dx, setDx] = useState(0), t0 = useRef(null);
+  const link = html`<a class=${'item' + (isEsc(r) ? ' esc' : '')} href=${'#/r/' + r.id} style=${dx ? { transform: `translateX(${dx}px)`, transition: 'none' } : null}>
     <i class=${'dot ' + r.triage}></i>
     <div class="grow">
       <div class="row"><b>${r.patient}${r.demo ? html` <span class="demo-tag">DEMO</span>` : ''}</b><small class="muted">${fmt(r.lastMsgAt || r.created)}</small></div>
@@ -213,6 +214,19 @@ function Item({ r }) {
       <small class="muted ell">${r.lastMsg || r.referrer}</small>
     </div>
   </a>`;
+  if (!onSwipe) return link;
+  const start = e => { const p = e.touches[0]; t0.current = { x: p.clientX, y: p.clientY, side: null }; };
+  const move = e => {
+    const s = t0.current; if (!s) return;
+    const x = e.touches[0].clientX - s.x, y = e.touches[0].clientY - s.y;
+    if (s.side === null && Math.hypot(x, y) > 8) s.side = Math.abs(x) > Math.abs(y);   // decide once: sideways swipe or page scroll
+    if (s.side) setDx(Math.min(0, x));
+  };
+  const end = () => {
+    const far = dx < -80; t0.current = null; setDx(0);
+    if (far && confirm(r.archived ? 'Move this chat back to Active?' : 'Archive this chat? It comes back to Active when there is a new message.')) onSwipe(r);
+  };
+  return html`<div class="swipe" data-label=${r.archived ? 'Unarchive' : 'Archive'} onTouchStart=${start} onTouchMove=${move} onTouchEnd=${end}>${link}</div>`;
 }
 
 // Filters survive leaving the list (open a referral, come back) for this session.
@@ -233,7 +247,7 @@ const STATUS_FILTERS = {
   advised: r => r.status === 'advised'
 };
 
-function List({ d }) {
+function List({ d, sync }) {
   const staff = d.me.role !== 'referrer';
   const [p, setP] = useState(listPrefs), [older, setOlder] = useState(null), [draft, setDraft] = useState(null);
   const upd = patch => { Object.assign(listPrefs, patch); setP({ ...listPrefs }); };
@@ -241,6 +255,11 @@ function List({ d }) {
   const seg = (key, opts) => html`<div class="seg">${opts.map(([v, label, n]) =>
     html`<button type="button" class=${p[key] === v ? 'on' : ''} onClick=${() => upd({ [key]: v })}>${label}${n ? html` <b class="badge">${n}</b>` : ''}</button>`)}</div>`;
   const unread = list => list.filter(r => r.unread).length || '';
+  // archiving is instant on screen; put back if the server says no
+  const archive = r => {
+    r.archived = !r.archived; upd({});
+    api('archive', { id: r.id, on: r.archived }).then(() => sync(true)).catch(e => { r.archived = !r.archived; upd({}); alert(e.message); });
+  };
 
   if (!staff) {
     const draftOk = draft && draft.startedAt && Date.now() - draft.startedAt < 864e5;
@@ -251,7 +270,7 @@ function List({ d }) {
         ? html`<a class="btn big" href="#/new">${draft && draft.startedAt ? 'Continue draft referral' : '+ New referral'}</a>`
         : html`<button class="btn big" disabled>Not accepting referrals</button>`}
       ${seg('arch', [[false, 'Active', unread(d.refs.filter(r => !r.archived))], [true, 'Archived']])}
-      ${refs.length ? refs.map(r => html`<${Item} r=${r} />`) : html`<p class="muted center">${p.arch ? 'Nothing archived.' : 'No active referrals.'}</p>`}
+      ${refs.length ? refs.map(r => html`<${Item} r=${r} onSwipe=${archive} />`) : html`<p class="muted center">${p.arch ? 'Nothing archived.' : 'No active referrals.'}</p>`}
     </main>`;
   }
 
@@ -283,7 +302,7 @@ function List({ d }) {
           ${sel('sort', 'Sort', [['triage', 'Triage, then oldest'], ['newest', 'Newest first'], ['oldest', 'Oldest first'], ['activity', 'Last activity']])}
         </div>`}
     <small class="muted">${refs.length} referral${refs.length === 1 ? '' : 's'}${older ? ' (all history)' : p.tab === 'practice' ? ' (open + last 60 days)' : ''}</small>
-    ${refs.length ? refs.map(r => html`<${Item} r=${r} />`)
+    ${refs.length ? refs.map(r => html`<${Item} r=${r} onSwipe=${p.tab === 'mine' ? archive : null} />`)
       : html`<p class="muted center">${p.tab === 'mine' ? (p.arch ? 'Nothing archived.' : 'No active referrals you are involved in.') : 'No referrals match.'}</p>`}
   </main>`;
 }
@@ -307,6 +326,34 @@ function Att({ f }) {
   if (/^image\//.test(f.mime)) return html`<a href=${url} target="_blank"><img class="att" src=${url} alt=${f.name} /></a>`;
   if (/^video\//.test(f.mime)) return html`<video class="att" src=${url} controls playsinline></video>`;
   return html`<a class="att" href=${url} target="_blank">📄 ${f.name}</a>`;
+}
+
+let staffList = null;   // GSH staff for hand over / add people: fetched once per visit
+function People({ d, t, act, sync }) {
+  const r = t.ref, me = d.me.id, isStaff = d.me.role !== 'referrer', [staff, setStaff] = useState(staffList);
+  useEffect(() => { if (isStaff && !staffList) api('listStaff').then(x => setStaff(staffList = x.staff)).catch(e => alert(e.message)); }, []);
+  const inChat = new Set(t.members.map(m => m.id));
+  const form = action => e => {
+    e.preventDefault();
+    const toId = e.target.toId.value;
+    if (toId) act('Saving…', () => api(action, { id: r.id, toId }));
+  };
+  const opts = list => list.map(x => html`<option value=${x.id}>${x.name}</option>`);
+  return html`<div class="card people">
+    <b>In this chat</b>
+    ${t.members.map(m => html`<div class="row"><span>${m.id === me ? 'You' : m.name}</span>
+      <small class="muted">${m.id === r.referrerId ? 'Referrer' : m.id === r.assigneeId ? 'GSH doctor' : ''}</small></div>`)}
+    ${isStaff && !staff && html`<small class="muted">Loading staff…</small>`}
+    ${t.can.outcome && staff && html`<form class="row" onSubmit=${form('handOver')}>
+      <select name="toId" class="grow"><option value="">Hand over to…</option>${opts(staff.filter(x => RECEIVERS.includes(x.role) && x.id !== r.assigneeId && x.id !== me))}</select>
+      <button class="btn sm">Hand over</button></form>
+      <small class="muted">The new doctor takes over the referral and you leave the chat. To stay in it, add them instead.</small>`}
+    ${isStaff && t.can.message && staff && html`<form class="row" onSubmit=${form('addPeople')}>
+      <select name="toId" class="grow"><option value="">Add to chat…</option>${opts(staff.filter(x => !inChat.has(x.id) && x.id !== me))}</select>
+      <button class="btn sm alt">Add</button></form>`}
+    ${isStaff && inChat.has(me) && me !== r.referrerId && me !== r.assigneeId && html`<button type="button" class="link red-t"
+      onClick=${() => confirm('Leave this chat? You can still find it under Practice patients.') && act('Leaving…', async () => { const res = await api('leave', { id: r.id }); go(''); sync(true); return res; })}>Leave chat</button>`}
+  </div>`;
 }
 
 const TICK = { pending: html`<span class="tick" title="Sending">🕓</span>`, sent: html`<span class="tick" title="Sent">✓</span>`,
@@ -349,7 +396,9 @@ function Thread({ d, t, setT, sync }) {
       ${(() => { const s = d.refs.find(x => x.id === r.id), on = !(s && s.archived);
         return html`<button type="button" class="btn alt sm" title=${on ? 'Hide from your active list until there is a new message' : ''}
           onClick=${async () => { await api('archive', { id: r.id, on }); await sync(true); if (on) go(''); }}>${on ? 'Archive' : 'Unarchive'}</button>`; })()}
+      <button type="button" class=${'btn sm' + (panel === 'people' ? '' : ' alt')} title="Who is in this chat" onClick=${() => setPanel(panel === 'people' ? '' : 'people')}>👥 ${t.members.length}</button>
     </div>
+    ${panel === 'people' && html`<${People} d=${d} t=${t} act=${act} sync=${sync} />`}
     ${!staff && r.triage === 'red' && r.status === 'sent' && !r.firstResponseAt && html`<div class="alert"><b>RED referral.</b> Please call if there is no response within 15 minutes:
       ${d.status.oncall ? html` ${d.status.oncall.name} ${tel(d.status.oncall.phone)}` : withTel(d.status.message)}</div>`}
     <details class="card">
@@ -375,7 +424,7 @@ function Thread({ d, t, setT, sync }) {
 
     <div class="msgs">
       ${[...t.msgs, ...pending.filter(m => m.refId === r.id)].map(m => {
-        if (m.kind === 'system' || m.kind === 'staff') return html`<div id=${'m-' + m.id} class=${'sys' + (m.kind === 'staff' ? ' staff' : '')}>
+        if (m.kind === 'system' || m.kind === 'staff' || m.kind === 'member') return html`<div id=${'m-' + m.id} class=${'sys' + (m.kind === 'staff' ? ' staff' : '')}>
           <span class="pre">${m.text}</span><small>${who(m)} · ${fmt(m.ts)}</small></div>`;
         const q = m.replyTo && byId[m.replyTo], tmp = m.id.startsWith('tmp');
         return html`<div id=${'m-' + m.id} class=${'msg ' + (m.senderId === d.me.id ? 'me' : 'them') + (m.kind === 'intervention' ? ' interv' : '') + (m.tick === 'failed' ? ' failed' : '')}>

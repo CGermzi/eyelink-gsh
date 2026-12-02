@@ -7,7 +7,7 @@ var TABS = {
     'patientName', 'patientSurname', 'idNumber', 'dob', 'sex', 'age', 'noIdReason', 'foreigner', 'docNumber', 'folderNumber', 'address', 'suburb', 'facility', 'occupation', 'patientPhone',
     'reason', 'vaRight', 'vaRightNote', 'vaLeft', 'vaLeftNote', 'clinicalSummary', 'questions', 'assigneeId', 'assignee', 'acceptedAt', 'apptDate', 'clinic', 'advice', 'firstResponseAt', 'escalatedAt',
     'oncall', 'participants', 'firstResponder', 'demo', 'lastMsgAt', 'lastMsg', 'files', 'img1', 'img2', 'img3', 'img4'],
-  Messages: ['id', 'referralId', 'ts', 'senderId', 'sender', 'kind', 'text', 'files', 'replyTo'],   // kind: msg | intervention | system | staff (staff = hidden from referrer)
+  Messages: ['id', 'referralId', 'ts', 'senderId', 'sender', 'kind', 'text', 'files', 'replyTo'],   // kind: msg | intervention | system | member (joined/left/handed over) | staff (staff = hidden from referrer)
   Reads: ['referralId', 'userId', 'readAt', 'archivedAt'],
   Sessions: ['tokenHash', 'userId', 'expires'],
   Drafts: ['userId', 'startedAt', 'updated', 'json'],
@@ -395,6 +395,34 @@ var AUTHED = {
     return thread_(r.id, u, false);
   },
 
+  // ----- who is in a referral's chat -----
+  // hand over: the new GSH doctor takes the referral and you leave the chat (use Add people to stay in it)
+  handOver: function (r, u) {
+    var t = thread_(r.id, u, false), ref = find_('Referrals', 'id', r.id), to = user_(r.toId);
+    if (!t.can.outcome) throw new Error('Only the GSH doctor on this referral, the on-call doctor or a consultant can hand it over');
+    if (!to || to.status !== 'active' || RECEIVERS.indexOf(to.role) < 0) bad_('Pick an MO, registrar or consultant', 'toId');
+    if (to.id === ref.assigneeId) bad_(displayName(to) + ' already has this referral', 'toId');
+    var ps = ids_(t).filter(function (x) { return x !== u.id || x === ref.referrerId; }).concat(to.id);
+    return members_(ref, u, ps, { assigneeId: to.id, assignee: displayName(to) },
+      displayName(u) + ' handed this referral over to ' + displayName(to) + '.', [to.id], 'Referral handed over to you');
+  },
+
+  addPeople: function (r, u) {
+    var t = thread_(r.id, u, false), ref = find_('Referrals', 'id', r.id), to = user_(r.toId), ps = ids_(t);
+    if (u.role === 'referrer' || !t.can.message) throw new Error('Only GSH staff who can message on this referral can add people');
+    if (!to || to.status !== 'active' || to.role === 'referrer') bad_('Pick a GSH staff member', 'toId');
+    if (ps.indexOf(to.id) >= 0) bad_(displayName(to) + ' is already in this chat', 'toId');
+    return members_(ref, u, ps.concat(u.id, to.id), {}, displayName(u) + ' added ' + displayName(to) + ' to the chat.', [to.id], 'You were added to a referral');
+  },
+
+  leave: function (r, u) {
+    var t = thread_(r.id, u, false), ref = find_('Referrals', 'id', r.id), ps = ids_(t);
+    if (ps.indexOf(u.id) < 0) throw new Error('You are not in this chat');
+    if (u.id === ref.referrerId) throw new Error('You referred this patient, so you stay in the chat');
+    if (u.id === ref.assigneeId) throw new Error('You are the GSH doctor on this referral. Hand it over to someone first.');
+    return members_(ref, u, ps.filter(function (x) { return x !== u.id; }), {}, displayName(u) + ' left the chat.', [], '');
+  },
+
   // ----- on call -----
   listStaff: function (r, u) {
     staffOnly_(u);
@@ -531,13 +559,14 @@ function thread_(id, u, opening) {
   markRead_(id, u.id, ref.lastMsgAt || ref.created);
 
   var demo = st.demo && ref.demo === 'yes';   // demo referrals: any doctor can reply and give an outcome
-  var canMsg = u.role === 'referrer' ? ref.referrerId === u.id
-    : u.role === 'consultant' || (RECEIVERS.indexOf(u.role) >= 0 && (isPart || demo || (isOncall && ref.status === 'sent')));
+  var canMsg = u.role === 'referrer' ? ref.referrerId === u.id   // staff added to the chat (techs and clerks too) can message
+    : u.role === 'consultant' || isPart || (RECEIVERS.indexOf(u.role) >= 0 && (demo || (isOncall && ref.status === 'sent')));
   var detail = strip_(ref);
   detail.files = JSON.parse(ref.files || '[]');
   if (ref.assigneeId) { var a = user_(ref.assigneeId); detail.assigneePhone = a && a.phone; }
   return {
     ref: detail, msgs: msgs,
+    members: parts.map(function (id) { var x = user_(id); return { id: id, name: x ? displayName(x) : id === ref.referrerId ? ref.referrer : 'Unknown', role: x ? x.role : '' }; }),
     can: {
       message: canMsg,
       intervene: u.role === 'consultant' && !isPart,
@@ -546,10 +575,23 @@ function thread_(id, u, opening) {
   };
 }
 
+// the chat's members: referrer, GSH doctor, and the participants column (everyone who messaged or was added, minus who left)
 function participants_(ref, msgs) {
-  var p = [ref.referrerId, ref.assigneeId];
-  msgs.forEach(function (m) { if (m.kind === 'msg' || m.kind === 'intervention') p.push(m.senderId); });
+  var p = [ref.referrerId, ref.assigneeId].concat(String(ref.participants || '').split(','));
+  if (!ref.participants) msgs.forEach(function (m) { if (m.kind === 'msg' || m.kind === 'intervention') p.push(m.senderId); });   // rows from before that column
   return p.filter(function (x, i) { return x && p.indexOf(x) === i; });
+}
+function ids_(t) { return t.members.map(function (m) { return m.id; }); }
+
+// joined / left / handed over: save the new member list, say so in the chat, tell only the person it concerns
+function members_(ref, u, ps, patch, text, notify, title) {
+  patch.participants = ps.filter(function (x, i) { return x && ps.indexOf(x) === i; }).join(',');
+  set_('Referrals', ref._row, patch);
+  for (var k in patch) ref[k] = patch[k];
+  addMsg_(ref, u, 'member', text);
+  push_(notify, title, displayName(u) + ': ' + (ref.reason || ''), ref.id, false);
+  bump_();
+  return thread_(ref.id, u, false);
 }
 
 function viewed_(u, ref) {
@@ -571,6 +613,7 @@ function addMsg_(ref, u, kind, text, files, replyTo) {
   });
   if (kind === 'staff') return;
   var patch = { updated: now, lastMsgAt: now, lastMsg: (text || 'Attachment').slice(0, 80) };
+  if (kind === 'member') { set_('Referrals', ref._row, patch); return; }   // members_ already saved the list and sends its own notice
   if (u && u.role !== 'referrer' && !ref.firstResponseAt) { patch.firstResponseAt = now; patch.firstResponder = displayName(u); }
   var ps = String(ref.participants || '').split(',').filter(String);
   if (u && ps.indexOf(u.id) < 0) { ps.push(u.id); patch.participants = ps.join(','); ref.participants = patch.participants; }
@@ -959,7 +1002,7 @@ function bad_(msg, field) { var e = new Error(msg); e.field = field; throw e; }
 
 // Actions that save something: the app retries them with the same request id after a dropped connection,
 // so a retry returns the first result instead of saving twice.
-var ONCE = { submitReferral: 1, sendMessage: 1, accept: 1, advise: 1 };
+var ONCE = { submitReferral: 1, sendMessage: 1, accept: 1, advise: 1, handOver: 1, addPeople: 1, leave: 1 };
 function once_(r, u) {
   var c = cache_(), k = 'rid:' + u.id + ':' + String(r.rid).slice(0, 40);
   var prev = locked_(function () { var p = c.get(k); if (!p) c.put(k, 'busy', 120); return p; });

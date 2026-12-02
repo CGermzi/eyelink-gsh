@@ -96,7 +96,9 @@ const base = { referrerConfirmed: true, triage: 'red', patientName: '=HYPERLINK(
   vaRight: '6/9', vaLeft: 'Cannot assess', vaLeftNote: 'Eye padded', clinicalSummary: 'Hit by stone', questions: 'Please assess for open globe', eyeR: [file], eyeL: [file2], files: [] };
 fails('submitReferral', { token: opt, data: { ...base, vaLeftNote: '' } }, /cannot be assessed/);
 fails('submitReferral', { token: opt, data: { ...base, vaRight: '6/10' } }, /visual acuity for the right/);
-fails('submitReferral', { token: opt, data: { ...base, eyeL: [] } }, /photo of each eye/);
+fails('submitReferral', { token: opt, data: { ...base, eyeL: [] } }, /photo of the left eye/);
+assert.strictEqual(call('submitReferral', { token: opt, data: { ...base, eyeL: [] } }).field, 'eyeL', 'errors name the box to fix');
+assert.strictEqual(call('submitReferral', { token: opt, data: { ...base, patientPhone: '12' } }).field, 'patientPhone');
 fails('submitReferral', { token: opt, data: { ...base, questions: '' } }, /Missing: questions/);
 fails('submitReferral', { token: opt, data: { ...base, patientPhone: '12' } }, /patient cell/);
 fails('submitReferral', { token: opt, data: { ...base, idNumber: '', noIdReason: 'Lost', foreigner: 'Yes', dob: '1990-05-05' } }, /document number/);
@@ -306,5 +308,14 @@ const optTok = ok('login', { email: 'optom@example.com', password: 'newpass12' }
 assert(ok('getFile', { token: optTok, id: pic.id }).data, 'anyone logged in can see a profile photo');
 assert.strictEqual(ok('updateProfile', { token: optTok, name: 'Olive', surname: 'Optom', phone: '083 111 2222', institution: 'Obs Eye Care', profession: 'Optometrist', about: 'Glaucoma interest. Mon-Fri 8-5.' }).me.about, 'Glaucoma interest. Mon-Fri 8-5.');
 assert.strictEqual(ok('setPhoto', { token: owner, id: '' }).me.photo, '', 'photo removed');
+
+// replies, and a retried send (same request id) is saved once
+const prior = ok('open', { token: owner, id: refId }).msgs, target = prior.at(-1).id;
+let rt = ok('sendMessage', { token: owner, id: refId, text: 'Re: that', replyTo: target, rid: 'abc123' });
+assert.strictEqual(rt.msgs.at(-1).replyTo, target, 'reply stored');
+rt = ok('sendMessage', { token: owner, id: refId, text: 'Re: that', replyTo: target, rid: 'abc123' });
+assert.strictEqual(rt.msgs.length, prior.length + 1, 'retry did not save a second copy');
+assert.strictEqual(ok('sendMessage', { token: owner, id: refId, text: 'x', replyTo: '=HACK()' }).msgs.at(-1).replyTo, '', 'bad reply id dropped');
+fails('accept', { token: owner, id: refId, apptDate: '2000-01-01', clinic: 'Retina' }, /in the past/);
 
 console.log('e2e passed');

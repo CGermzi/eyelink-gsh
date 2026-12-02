@@ -97,6 +97,16 @@ dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margi
 .msg.interv { border: 2px solid #6a1b9a; }
 .who { display: block; color: var(--accent); font-weight: 600; } .time { display: block; text-align: right; color: var(--muted); font-size: 11px; }
 .tick { letter-spacing: -3px; margin-left: 4px; } .tick.read { color: #1e88e5; }
+.msg.me .who { color: var(--muted); } .msg.failed { border-color: var(--red); }
+.reply { font-size: 11px; margin-right: 6px; padding: 0; }
+.quote { display: block; width: 100%; text-align: left; border: 0; border-left: 3px solid var(--blue); background: rgba(0,0,0,.05); border-radius: 6px; padding: 4px 8px; margin: 2px 0 4px; font: inherit; font-size: 13px; color: inherit; cursor: pointer; }
+.quote b { display: block; font-size: 12px; color: var(--accent); }
+.replying { display: flex; align-items: center; gap: 8px; border-left: 3px solid var(--blue); background: var(--card); padding: 6px 8px; border-radius: 6px; margin-bottom: 6px; }
+.replying small { display: block; color: var(--muted); }
+.flash { box-shadow: 0 0 0 3px var(--blue); transition: box-shadow .3s; }
+.errf input, .errf select, .errf textarea { border-color: var(--red) !important; box-shadow: 0 0 0 2px #f5c2bd; }
+.slot.errf, .chk.errf { outline: 2px solid var(--red); outline-offset: 4px; border-radius: 8px; }
+.errf, #f-triage { scroll-margin: 90px; }
 .sys { align-self: center; text-align: center; background: #eef2f5; border-radius: 10px; padding: 6px 10px; font-size: 14px; max-width: 90%; }
 .sys small { display: block; color: var(--muted); font-size: 11px; } .sys.staff { font-style: italic; background: #fff8e1; }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; }

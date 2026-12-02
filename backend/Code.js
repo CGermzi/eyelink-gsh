@@ -7,7 +7,7 @@ var TABS = {
     'patientName', 'patientSurname', 'idNumber', 'dob', 'sex', 'age', 'noIdReason', 'foreigner', 'docNumber', 'folderNumber', 'address', 'suburb', 'facility', 'occupation', 'patientPhone',
     'reason', 'vaRight', 'vaRightNote', 'vaLeft', 'vaLeftNote', 'clinicalSummary', 'questions', 'assigneeId', 'assignee', 'acceptedAt', 'apptDate', 'clinic', 'advice', 'firstResponseAt', 'escalatedAt',
     'oncall', 'participants', 'firstResponder', 'demo', 'lastMsgAt', 'lastMsg', 'files', 'img1', 'img2', 'img3', 'img4'],
-  Messages: ['id', 'referralId', 'ts', 'senderId', 'sender', 'kind', 'text', 'files'],   // kind: msg | intervention | system | staff (staff = hidden from referrer)
+  Messages: ['id', 'referralId', 'ts', 'senderId', 'sender', 'kind', 'text', 'files', 'replyTo'],   // kind: msg | intervention | system | staff (staff = hidden from referrer)
   Reads: ['referralId', 'userId', 'readAt', 'archivedAt'],
   Sessions: ['tokenHash', 'userId', 'expires'],
   Drafts: ['userId', 'startedAt', 'updated', 'json'],
@@ -35,11 +35,11 @@ function doPost(e) {
     var r = JSON.parse(e.postData.contents);
     schema_();
     if (PUBLIC[r.action]) out = PUBLIC[r.action](r);
-    else if (AUTHED[r.action]) out = AUTHED[r.action](r, auth_(r.token));
+    else if (AUTHED[r.action]) { var u = auth_(r.token); out = r.rid && ONCE[r.action] ? once_(r, u) : AUTHED[r.action](r, u); }
     else throw new Error('Unknown action');
   } catch (err) {
     console.error(err && err.stack || err);
-    out = { error: err.message };
+    out = { error: err.message, field: err.field || '' };   // field: which form box the problem is in
   }
   return ContentService.createTextOutput(JSON.stringify(out || {})).setMimeType(ContentService.MimeType.JSON);
 }
@@ -296,27 +296,29 @@ var AUTHED = {
     var st = status_();
     if (u.role !== 'referrer' && !st.demo) throw new Error('GSH Ophthalmology staff cannot send referrals in EyeLink');
     var d = r.data || {};
-    if (!d.referrerConfirmed) throw new Error('Confirm that your details are correct');
+    if (!d.referrerConfirmed) bad_('Confirm that your details are correct', 'referrerConfirmed');
     need_(d, ['triage', 'patientName', 'patientSurname', 'folderNumber', 'patientPhone', 'address', 'suburb', 'occupation', 'reason', 'clinicalSummary', 'questions']);
-    if (TRIAGE.indexOf(d.triage) < 0) throw new Error('Choose a triage colour');
-    if (!normPhone(d.patientPhone)) throw new Error('Enter a valid patient cell number');
+    if (TRIAGE.indexOf(d.triage) < 0) bad_('Choose a triage colour', 'triage');
+    if (!normPhone(d.patientPhone)) bad_('Enter a valid patient cell number', 'patientPhone');
     // the ID number must be internally valid AND agree with the sex chosen; without an ID, date of birth is required
     var pid = d.idNumber ? parseSAID(d.idNumber) : null;
-    if (pid && pid.error) throw new Error('SA ID number: ' + pid.error);
-    if (['Male', 'Female'].indexOf(d.sex) < 0) throw new Error("Choose the patient's sex");
-    if (pid && pid.sex !== d.sex) throw new Error('The ID number belongs to a ' + pid.sex.toLowerCase() + ' but ' + d.sex.toLowerCase() + ' was chosen. Check the ID number or the sex.');
+    if (pid && pid.error) bad_('SA ID number: ' + pid.error, 'idNumber');
+    if (['Male', 'Female'].indexOf(d.sex) < 0) bad_("Choose the patient's sex", 'sex');
+    if (pid && pid.sex !== d.sex) bad_('The ID number belongs to a ' + pid.sex.toLowerCase() + ' but ' + d.sex.toLowerCase() + ' was chosen. Check the ID number or the sex.', 'sex');
     var dob = new Date((pid ? pid.dob : String(d.dob || '')) + 'T00:00:00');
-    if (isNaN(dob) || dob > new Date() || ageOn(dob, new Date()).years > 120) throw new Error('Enter a valid date of birth');
+    if (isNaN(dob) || dob > new Date() || ageOn(dob, new Date()).years > 120) bad_('Enter a valid date of birth', pid ? 'idNumber' : 'dob');
     if (!pid) {
-      if (!d.noIdReason || ['Yes', 'No'].indexOf(d.foreigner) < 0) throw new Error('No ID number: give the reason and say whether the patient is a foreign national');
-      if (d.foreigner === 'Yes' && !String(d.docNumber || '').trim()) throw new Error('Enter the passport / permit / asylum document number');
+      if (!d.noIdReason) bad_('No ID number: give the reason', 'noIdReason');
+      if (['Yes', 'No'].indexOf(d.foreigner) < 0) bad_('Say whether the patient is a foreign national', 'foreigner');
+      if (d.foreigner === 'Yes' && !String(d.docNumber || '').trim()) bad_('Enter the passport / permit / asylum document number', 'docNumber');
     }
     [['vaRight', 'right'], ['vaLeft', 'left']].forEach(function (e) {
-      if (VA_OPTIONS.indexOf(d[e[0]]) < 0) throw new Error('Choose the visual acuity for the ' + e[1] + ' eye');
-      if (d[e[0]] === 'Cannot assess' && !String(d[e[0] + 'Note'] || '').trim()) throw new Error('Say why the ' + e[1] + ' eye VA cannot be assessed');
+      if (VA_OPTIONS.indexOf(d[e[0]]) < 0) bad_('Choose the visual acuity for the ' + e[1] + ' eye', e[0]);
+      if (d[e[0]] === 'Cannot assess' && !String(d[e[0] + 'Note'] || '').trim()) bad_('Say why the ' + e[1] + ' eye VA cannot be assessed', e[0] + 'Note');
     });
     var isImg = function (f) { return /^image\//.test(f.mime); };
-    if (!(d.eyeR || []).some(isImg) || !(d.eyeL || []).some(isImg)) throw new Error('Add a close-up photo of each eye');
+    if (!(d.eyeR || []).some(isImg)) bad_('Add a close-up photo of the right eye', 'eyeR');
+    if (!(d.eyeL || []).some(isImg)) bad_('Add a close-up photo of the left eye', 'eyeL');
     if (!st.online && !st.demo) {
       var dr = find_('Drafts', 'userId', u.id);
       if (!dr || Date.now() - dr.startedAt > 864e5) throw new Error(st.message);
@@ -365,7 +367,8 @@ var AUTHED = {
     var text = clean_(r.text, 5000), files = attach_(r.fileIds || [], r.id, u);
     if (!text && !files.length) throw new Error('Empty message');
     var ref = find_('Referrals', 'id', r.id);
-    addMsg_(ref, u, t.can.intervene ? 'intervention' : 'msg', text, files);
+    var replyTo = /^M[0-9a-f]{8}$/.test(r.replyTo || '') ? r.replyTo : '';
+    addMsg_(ref, u, t.can.intervene ? 'intervention' : 'msg', text, files, replyTo);
     markRead_(r.id, u.id);
     bump_();
     return thread_(r.id, u, false);
@@ -376,7 +379,8 @@ var AUTHED = {
     if (!t.can.outcome) throw new Error('Not allowed');
     need_(r, ['apptDate', 'clinic']);
     var ref = find_('Referrals', 'id', r.id), when = new Date(r.apptDate + 'T00:00:00');
-    if (isNaN(when)) throw new Error('Pick an appointment date');
+    if (isNaN(when)) bad_('Pick an appointment date', 'apptDate');
+    if (when < new Date(Utilities.formatDate(new Date(), 'Africa/Johannesburg', 'yyyy-MM-dd') + 'T00:00:00')) bad_('The appointment date is in the past', 'apptDate');
     outcome_(ref, u, { status: 'accepted', acceptedAt: new Date(), apptDate: when, clinic: clean_(r.clinic) },
       'ACCEPTED by ' + displayName(u) + '. Appointment: ' + Utilities.formatDate(when, 'Africa/Johannesburg', 'EEE d MMM yyyy') + ', ' + clean_(r.clinic) + '.');
     return thread_(r.id, u, false);
@@ -559,11 +563,11 @@ function viewed_(u, ref) {
   }
 }
 
-function addMsg_(ref, u, kind, text, files) {
+function addMsg_(ref, u, kind, text, files, replyTo) {
   var now = new Date();
   append_('Messages', {
     id: 'M' + Utilities.getUuid().slice(0, 8), referralId: ref.id, ts: now, senderId: u ? u.id : '',
-    sender: u ? displayName(u) : 'GSH Ophthalmology', kind: kind, text: text || '', files: JSON.stringify(files || [])
+    sender: u ? displayName(u) : 'GSH Ophthalmology', kind: kind, text: text || '', files: JSON.stringify(files || []), replyTo: replyTo || ''
   });
   if (kind === 'staff') return;
   var patch = { updated: now, lastMsgAt: now, lastMsg: (text || 'Attachment').slice(0, 80) };
@@ -572,8 +576,9 @@ function addMsg_(ref, u, kind, text, files) {
   if (u && ps.indexOf(u.id) < 0) { ps.push(u.id); patch.participants = ps.join(','); ref.participants = patch.participants; }
   set_('Referrals', ref._row, patch);
   if (!u) return;
-  var st = status_(), to = participants_(ref, msgs_(ref.id)).concat(ref.status === 'sent' && st.oncall ? [st.oncall.id] : [])
-    .filter(function (x) { return x !== u.id; });
+  // participants are kept on the referral row, so no second read of Messages
+  var st = status_(), to = ps.concat(ref.referrerId, ref.assigneeId || [], ref.status === 'sent' && st.oncall ? [st.oncall.id] : [])
+    .filter(function (x, i, a) { return x && x !== u.id && a.indexOf(x) === i; });
   push_(to, 'New message: ' + TRIAGE_INFO[ref.triage].label + ' referral', (kind === 'intervention' ? 'Consultant: ' : '') + (ref.reason || ''), ref.id, false);
 }
 
@@ -946,7 +951,22 @@ function folder_() {
 }
 
 function need_(o, keys) {
-  keys.forEach(function (k) { if (!String(o[k] == null ? '' : o[k]).trim()) throw new Error('Missing: ' + k.replace(/([A-Z])/g, ' $1').toLowerCase()); });
+  keys.forEach(function (k) { if (!String(o[k] == null ? '' : o[k]).trim()) bad_('Missing: ' + k.replace(/([A-Z])/g, ' $1').toLowerCase(), k); });
+}
+function bad_(msg, field) { var e = new Error(msg); e.field = field; throw e; }
+
+// Actions that save something: the app retries them with the same request id after a dropped connection,
+// so a retry returns the first result instead of saving twice.
+var ONCE = { submitReferral: 1, sendMessage: 1, accept: 1, advise: 1 };
+function once_(r, u) {
+  var c = cache_(), k = 'rid:' + u.id + ':' + String(r.rid).slice(0, 40);
+  var prev = locked_(function () { var p = c.get(k); if (!p) c.put(k, 'busy', 120); return p; });
+  for (var i = 0; i < 40 && prev === 'busy'; i++) { Utilities.sleep(500); prev = c.get(k); }   // first copy still running
+  if (prev === 'busy') throw new Error('Still saving your last request. Wait a minute and check before trying again.');
+  if (prev) return r.action === 'submitReferral' ? JSON.parse(prev) : thread_(r.id, u, false);
+  try { var out = AUTHED[r.action](r, u); } catch (e) { c.remove(k); throw e; }
+  c.put(k, r.action === 'submitReferral' ? JSON.stringify(out) : '1', 21600);
+  return out;
 }
 function clean_(s, max) { return String(s == null ? '' : s).trim().slice(0, max || 300); }
 function normEmail_(e) { e = String(e || '').trim().toLowerCase(); return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e) ? e : ''; }

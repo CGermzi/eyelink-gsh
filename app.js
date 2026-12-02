@@ -7,11 +7,21 @@ const FB = 'https://www.gstatic.com/firebasejs/10.12.2/';
 
 // ---------- plumbing ----------
 
+const DOING = { submitReferral: 'Sending the referral', sendMessage: 'Sending your message', saveDraft: 'Saving the draft', uploadFile: 'Uploading the file',
+  accept: 'Saving the acceptance', advise: 'Saving the advice', login: 'Logging in', signup: 'Creating your account', open: 'Opening the referral' };
+
 async function api(action, data = {}) {
-  const res = await fetch(CONFIG.API_URL, { method: 'POST', body: JSON.stringify({ action, token: localStorage.getItem('token'), ...data }) });
-  const j = await res.json();
+  const body = JSON.stringify({ action, token: localStorage.getItem('token'), rid: Date.now().toString(36) + Math.random().toString(36).slice(2, 8), ...data });
+  let j;
+  for (let i = 0; !j; i++) {
+    try { j = JSON.parse(await (await fetch(CONFIG.API_URL, { method: 'POST', body })).text()); }
+    catch (e) {   // no signal, or Google sent an error page instead of EyeLink's answer
+      if (i >= 1) throw new Error((DOING[action] || 'Contacting EyeLink') + ' failed: no answer from the EyeLink server (weak signal, or Google is busy). Nothing you typed is lost. Check your connection and try again.');
+      await new Promise(ok => setTimeout(ok, 1500));
+    }
+  }
   if (j.error === 'AUTH') { localStorage.removeItem('token'); location.hash = ''; location.reload(); }
-  if (j.error) throw new Error(j.error);
+  if (j.error) throw Object.assign(new Error(j.error), { field: j.field });
   return j;
 }
 
@@ -299,20 +309,35 @@ function Att({ f }) {
   return html`<a class="att" href=${url} target="_blank">📄 ${f.name}</a>`;
 }
 
-const TICK = { sent: html`<span class="tick">✓</span>`, delivered: html`<span class="tick">✓✓</span>`, read: html`<span class="tick read">✓✓</span>` };
+const TICK = { pending: html`<span class="tick" title="Sending">🕓</span>`, sent: html`<span class="tick" title="Sent">✓</span>`,
+  delivered: html`<span class="tick" title="Delivered">✓✓</span>`, read: html`<span class="tick read" title="Read">✓✓</span>` };
+const jump = id => { const el = document.getElementById('m-' + id); if (el) { el.scrollIntoView({ block: 'center', behavior: 'smooth' }); el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 1200); } };
 
 function Thread({ d, t, setT, sync }) {
   const [text, setText] = useState(''), [files, setFiles] = useState([]), [busy, setBusy] = useState(''), [panel, setPanel] = useState('');
-  const end = useRef();
-  useEffect(() => { end.current && end.current.scrollIntoView(); }, [t && t.msgs.length]);
+  const [reply, setReply] = useState(null), [pending, setPending] = useState([]);   // pending: my messages on their way to the server
+  const end = useRef(), box = useRef();
+  useEffect(() => { end.current && end.current.scrollIntoView(); }, [t && t.msgs.length, pending.length]);
+  useEffect(() => setReply(null), [t && t.ref.id]);
   if (!t) return html`<main class="center muted">Loading referral…</main>`;
   const r = t.ref, staff = d.me.role !== 'referrer';
-  const act = async (label, fn) => { setBusy(label); try { setT(await fn()); } catch (e) { alert(e.message); } setBusy(''); };
+  const fresh = res => setT(x => !x || x.ref.id === res.ref.id ? res : x);   // ignore answers for a chat you've left
+  const act = async (label, fn) => { if (busy) return; setBusy(label); try { fresh(await fn()); } catch (e) { alert(e.message); } setBusy(''); };
 
-  const send = e => { e.preventDefault(); act('Sending…', async () => {
-    const res = await api('sendMessage', { id: r.id, text, fileIds: files.map(f => f.id) });
-    setText(''); setFiles([]); return res;
-  }); };
+  // messages show at once with a clock; the server's answer replaces them (same request id, so a retry never doubles up)
+  const post = m => api('sendMessage', { id: r.id, text: m.text, fileIds: m.files.map(f => f.id), replyTo: m.replyTo, rid: m.id })
+    .then(res => { fresh(res); setPending(p => p.filter(x => x.id !== m.id)); })
+    .catch(er => setPending(p => p.map(x => x.id === m.id ? { ...x, tick: 'failed', err: er.message } : x)));
+  const send = e => {
+    e.preventDefault();
+    if (!text.trim() && !files.length) return;
+    const m = { id: 'tmp' + Date.now().toString(36), senderId: d.me.id, kind: 'msg', text: text.trim(), files, ts: Date.now(), tick: 'pending', refId: r.id, replyTo: reply ? reply.id : '' };
+    setPending(p => [...p, m]); setText(''); setFiles([]); setReply(null);
+    post(m);
+  };
+  const retry = m => { setPending(p => p.map(x => x.id === m.id ? { ...x, tick: 'pending' } : x)); post(m); };
+  const byId = Object.fromEntries(t.msgs.map(m => [m.id, m]));
+  const who = m => m.senderId === d.me.id ? 'You' : m.sender;
   const attach = async e => { setBusy('Uploading…'); try { setFiles([...files, ...await uploadAll(e.target.files)]); } catch (err) { alert(err.message); } setBusy(''); e.target.value = ''; };
   const outcome = e => { e.preventDefault(); const f = Object.fromEntries(new FormData(e.target)); act('Saving…', async () => { const res = await api(panel, { id: r.id, ...f }); setPanel(''); return res; }); };
 
@@ -349,36 +374,45 @@ function Thread({ d, t, setT, sync }) {
     </details>
 
     <div class="msgs">
-      ${t.msgs.map(m => m.kind === 'system' || m.kind === 'staff'
-        ? html`<div class=${'sys' + (m.kind === 'staff' ? ' staff' : '')}><span class="pre">${m.text}</span><small>${fmt(m.ts)}</small></div>`
-        : html`<div class=${'msg ' + (m.senderId === d.me.id ? 'me' : 'them') + (m.kind === 'intervention' ? ' interv' : '')}>
-            ${m.senderId !== d.me.id && html`<small class="who">${m.sender}${m.kind === 'intervention' ? ' · consultant intervention' : ''}</small>`}
-            ${m.text && html`<div class="pre">${m.text}</div>`}
-            ${m.files.map(f => html`<${Att} f=${f} />`)}
-            <small class="time">${fmt(m.ts)} ${m.tick && TICK[m.tick]}</small>
-          </div>`)}
+      ${[...t.msgs, ...pending.filter(m => m.refId === r.id)].map(m => {
+        if (m.kind === 'system' || m.kind === 'staff') return html`<div id=${'m-' + m.id} class=${'sys' + (m.kind === 'staff' ? ' staff' : '')}>
+          <span class="pre">${m.text}</span><small>${who(m)} · ${fmt(m.ts)}</small></div>`;
+        const q = m.replyTo && byId[m.replyTo], tmp = m.id.startsWith('tmp');
+        return html`<div id=${'m-' + m.id} class=${'msg ' + (m.senderId === d.me.id ? 'me' : 'them') + (m.kind === 'intervention' ? ' interv' : '') + (m.tick === 'failed' ? ' failed' : '')}>
+          <small class="who">${who(m)}${m.kind === 'intervention' ? ' · consultant intervention' : ''}</small>
+          ${q && html`<button type="button" class="quote" onClick=${() => jump(q.id)}><b>${who(q)}</b><span class="ell">${q.text || '📎 Attachment'}</span></button>`}
+          ${m.text && html`<div class="pre">${m.text}</div>`}
+          ${m.files.map(f => html`<${Att} f=${f} />`)}
+          <small class="time">
+            ${t.can.message && !tmp && html`<button type="button" class="link reply" onClick=${() => { setReply(m); box.current && box.current.focus(); }}>↩ Reply</button>`}
+            ${fmt(m.ts)} ${m.tick && TICK[m.tick]}</small>
+          ${m.tick === 'failed' && html`<button type="button" class="link red-t" onClick=${() => retry(m)} title=${m.err}>⚠ Not sent. Tap to try again</button>`}
+        </div>`;
+      })}
       <div ref=${end}></div>
     </div>
 
     ${t.can.outcome && html`<div class="actions">
-      <button class="btn sm" onClick=${() => setPanel(panel === 'accept' ? '' : 'accept')}>Accept + appointment</button>
-      <button class="btn sm alt" onClick=${() => setPanel(panel === 'advise' ? '' : 'advise')}>Management advised</button>
+      <button class="btn sm" disabled=${!!busy} onClick=${() => setPanel(panel === 'accept' ? '' : 'accept')}>Accept + appointment</button>
+      <button class="btn sm alt" disabled=${!!busy} onClick=${() => setPanel(panel === 'advise' ? '' : 'advise')}>Management advised</button>
     </div>`}
     ${panel === 'accept' && html`<form class="card" onSubmit=${outcome}>
-      <label class="f"><span>Appointment date</span><input type="date" name="apptDate" required /></label>
+      <label class="f"><span>Appointment date</span><input type="date" name="apptDate" required min=${new Date().toLocaleDateString('en-CA')} /></label>
       <label class="f"><span>Clinic</span><input name="clinic" required placeholder="e.g. Eye casualty, Retina clinic" /></label>
-      <button class="btn">Accept referral</button></form>`}
+      <button class="btn" disabled=${!!busy}>${busy || 'Accept referral'}</button></form>`}
     ${panel === 'advise' && html`<form class="card" onSubmit=${outcome}>
       <label class="f"><span>Management advised</span><textarea name="advice" rows="4" required></textarea></label>
-      <button class="btn">Send advice and close</button></form>`}
+      <button class="btn" disabled=${!!busy}>${busy || 'Send advice and close'}</button></form>`}
 
     ${t.can.message ? html`<form class="composer" onSubmit=${send}>
       ${t.can.intervene && html`<small class="interv-note">Not involved: your message will show as a consultant intervention.</small>`}
+      ${reply && html`<div class="replying"><div class="grow"><b>Replying to ${reply.senderId === d.me.id ? 'your message' : reply.sender}</b><small class="ell">${reply.text || '📎 Attachment'}</small></div>
+        <button type="button" class="link" onClick=${() => setReply(null)} aria-label="Cancel reply">✕</button></div>`}
       ${files.length > 0 && html`<small>${files.length} attachment(s) ready <button type="button" class="link" onClick=${() => setFiles([])}>remove</button></small>`}
       <div class="row">
         <label class="btn icon" title="Attach photo, video or PDF">📎<input type="file" hidden multiple accept="image/*,video/*,application/pdf" onChange=${attach} /></label>
-        <textarea rows="1" placeholder="Message" value=${text} onInput=${e => setText(e.target.value)}></textarea>
-        <button class="btn icon" disabled=${!!busy || (!text.trim() && !files.length)}>➤</button>
+        <textarea rows="1" placeholder="Message" ref=${box} value=${text} onInput=${e => setText(e.target.value)}></textarea>
+        <button class="btn icon" disabled=${busy === 'Uploading…' || (!text.trim() && !files.length)} aria-label="Send">➤</button>
       </div>
       ${busy && html`<small class="muted">${busy}</small>`}
     </form>`
@@ -389,11 +423,15 @@ function Thread({ d, t, setT, sync }) {
 // ---------- new referral ----------
 
 const STEPS = ['Your details', 'Patient', 'Triage', 'Clinical'];
+const LATER = { referrerConfirmed: 0, triage: 2, reason: 2, vaRight: 3, vaLeft: 3, vaRightNote: 3, vaLeftNote: 3, eyeR: 3, eyeL: 3, clinicalSummary: 3, questions: 3, files: 3 };
+const stepOf = f => f in LATER ? LATER[f] : 1;   // every other field is on the Patient step
 
 function NewReferral({ d, sync }) {
   const [data, setData] = useState(null), [startedAt, setStartedAt] = useState(null), [D, setDrain] = useState(null);
   const [err, setErr] = useState(''), [busy, setBusy] = useState(''), [saved, setSaved] = useState(''), [editMe, setEditMe] = useState(false);
+  const [errField, setErrField] = useState('');   // the box the error is about: outlined red and scrolled to
   const [openTri, setOpenTri] = useState(null), [vaTest, setVaTest] = useState(null);   // openTri null = open the chosen colour
+  const sendId = useRef('ref' + Date.now().toString(36));   // same id on every Send tap: a referral is only ever saved once
   const loaded = useRef(false), focusEl = useRef(el => el && el.focus()).current;   // stable ref: focuses once when the box appears
   useEffect(() => {
     api('getDraft').then(r => { setData(r.data || { files: [], step: 0 }); setStartedAt(r.startedAt || null); });
@@ -402,10 +440,14 @@ function NewReferral({ d, sync }) {
   useEffect(() => {   // autosave the draft to the cloud
     if (!data) return;
     if (!loaded.current) { loaded.current = true; return; }
-    const t = setTimeout(() => api('saveDraft', { data }).then(r => { setStartedAt(r.startedAt); setSaved('Draft saved ' + fmt(Date.now())); }).catch(e => setErr(e.message)), 1200);
+    const t = setTimeout(() => api('saveDraft', { data }).then(r => { setStartedAt(r.startedAt); setSaved('Draft saved ' + fmt(Date.now())); })
+      .catch(() => setSaved('⚠ Draft not saved yet (no signal?). It retries when you type.')), 1200);
     return () => clearTimeout(t);
   }, [data]);
   useEffect(() => { scrollTo(0, 0); }, [data && data.step]);
+  const toField = () => { const el = document.getElementById('f-' + errField); if (!el) return;
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' }); const i = el.querySelector('input:not([type=file]),select,textarea'); i && i.focus({ preventScroll: true }); };
+  useEffect(() => { if (errField) toField(); }, [errField, data && data.step]);
 
   if (!data) return html`<main class="center muted">Loading…</main>`;
   const online = d.status.online, within = startedAt && Date.now() - startedAt < 864e5;
@@ -414,7 +456,14 @@ function NewReferral({ d, sync }) {
       <button class="btn alt" onClick=${() => api('discardDraft').then(() => go(''))}>Discard draft</button>`}</main>`;
 
   const me = d.me, step = data.step || 0;
-  const set = k => e => setData({ ...data, [k]: e.target.value });
+  const set = k => e => { if (k === errField) { setErrField(''); setErr(''); } setData({ ...data, [k]: e.target.value }); };
+  const show = ([msg, field]) => {   // msg + the box it is about; jumps to that step
+    const s = stepOf(field);
+    setErr(STEPS[s] + ' › ' + msg); setErrField(field);
+    if (s !== (data.step || 0)) setData(x => ({ ...x, step: s }));
+  };
+  const fc = (k, base = 'f') => base + (errField === k ? ' errf' : '');
+  const E = k => errField === k && html`<small class="red-t">⚠ ${err.split(' › ').pop()}</small>`;
   const val = k => data[k] || '';
   const idInfo = !data.noId && val('idNumber').trim() ? parseSAID(data.idNumber) : null;   // what the ID number says
   const sexClash = idInfo && !idInfo.error && data.sex && idInfo.sex !== data.sex;
@@ -424,43 +473,49 @@ function NewReferral({ d, sync }) {
   const attachTo = key => async e => {   // uploads run while the user keeps typing, so merge into the latest data
     const list = [...e.target.files]; e.target.value = '';
     setBusy('Uploading…');
-    try { const up = await uploadAll(list); setData(x => ({ ...x, [key]: [...(x[key] || []), ...up] })); } catch (x) { setErr(x.message); }
+    try { const up = await uploadAll(list); setData(x => ({ ...x, [key]: [...(x[key] || []), ...up] })); if (errField === key) { setErr(''); setErrField(''); } } catch (x) { setErr(x.message); }
     setBusy('');
   };
   const drop = (key, i) => setData({ ...data, [key]: data[key].filter((_, j) => j !== i) });
-  const goStep = n => { setErr(''); setData({ ...data, step: n }); };
+  const goStep = n => { setErr(''); setErrField(''); setData({ ...data, step: n }); };
+  // each check gives [what is wrong, which box]
   const checks = [
-    () => !data.referrerConfirmed && 'Tick the box to confirm your details are correct',
-    () => (!data.noId && (!idInfo || idInfo.error) && 'SA ID number: ' + ((idInfo && idInfo.error) || 'enter it, or tick "No SA ID number"'))
-      || (!data.sex && "Choose the patient's sex")
-      || (sexClash && 'The ID number belongs to a ' + idInfo.sex.toLowerCase() + ', but ' + data.sex.toLowerCase() + ' is chosen. Check the ID number or the sex.')
-      || (data.noId && !dobAge && 'Enter the date of birth')
-      || (data.noId && (!data.noIdReason || !data.foreigner) && 'Give the reason there is no ID number and whether the patient is a foreign national')
-      || (!normPhone(data.patientPhone) && 'Enter a valid patient cell number'),
-    () => (!data.triage && 'Tap a colour and pick a diagnosis, or choose Other and type it') || (!val('reason').trim() && 'Type the diagnosis'),
-    () => ((!VA_OPTIONS.includes(data.vaRight) || !VA_OPTIONS.includes(data.vaLeft)) && 'Choose the visual acuity for both eyes')
-      || (['vaRight', 'vaLeft'].some(k => data[k] === 'Cannot assess' && !val(k + 'Note').trim()) && 'Say why the VA cannot be assessed')
-      || (!(data.eyeR || []).length && 'Add a close-up photo of the right eye')
-      || (!(data.eyeL || []).length && 'Add a close-up photo of the left eye')
+    () => !data.referrerConfirmed && ['Tick the box to confirm your details are correct', 'referrerConfirmed'],
+    () => (!data.noId && (!idInfo || idInfo.error) && ['SA ID number: ' + ((idInfo && idInfo.error) || 'enter it, or tick "No SA ID number"'), 'idNumber'])
+      || (!data.sex && ["Choose the patient's sex", 'sex'])
+      || (sexClash && ['The ID number belongs to a ' + idInfo.sex.toLowerCase() + ', but ' + data.sex.toLowerCase() + ' is chosen. Check the ID number or the sex.', 'sex'])
+      || (data.noId && !dobAge && ['Enter the date of birth', 'dob'])
+      || (data.noId && !val('noIdReason').trim() && ['Give the reason there is no ID number', 'noIdReason'])
+      || (data.noId && !data.foreigner && ['Say whether the patient is a foreign national', 'foreigner'])
+      || (!normPhone(data.patientPhone) && ['Enter a valid South African cell number, e.g. 082 123 4567', 'patientPhone']),
+    () => (!data.triage && ['Tap a colour and pick a diagnosis, or choose Other and type it', 'triage']) || (!val('reason').trim() && ['Type the diagnosis', 'reason']),
+    () => (!VA_OPTIONS.includes(data.vaRight) && ['Choose the visual acuity for the right eye', 'vaRight'])
+      || (!VA_OPTIONS.includes(data.vaLeft) && ['Choose the visual acuity for the left eye', 'vaLeft'])
+      || (data.vaRight === 'Cannot assess' && !val('vaRightNote').trim() && ['Say why the right eye VA cannot be assessed', 'vaRightNote'])
+      || (data.vaLeft === 'Cannot assess' && !val('vaLeftNote').trim() && ['Say why the left eye VA cannot be assessed', 'vaLeftNote'])
+      || (!(data.eyeR || []).length && ['Add a close-up photo of the right eye', 'eyeR'])
+      || (!(data.eyeL || []).length && ['Add a close-up photo of the left eye', 'eyeL'])
+      || (!val('clinicalSummary').trim() && ['Write the clinical summary', 'clinicalSummary'])
+      || (!val('questions').trim() && ['Write the clinical questions / reason for referral', 'questions'])
   ];
   const next = async e => {
     e.preventDefault();
     const bad = checks[step]();
-    if (bad) return setErr(bad);
+    if (bad) return show(bad);
     if (step < 3) return goStep(step + 1);
-    const firstBad = checks.findIndex(c => c());
-    if (firstBad >= 0) return goStep(firstBad);
-    setErr(''); setBusy('Sending…');
+    const firstBad = checks.map(c => c()).find(Boolean);
+    if (firstBad) return show(firstBad);
+    setErr(''); setErrField(''); setBusy('Sending…');
     try {
-      const r = await api('submitReferral', { data: { ...data, idNumber: data.noId ? '' : data.idNumber, facility: routes.join(' or ') } });
+      const r = await api('submitReferral', { data: { ...data, idNumber: data.noId ? '' : data.idNumber, facility: routes.join(' or ') }, rid: sendId.current });
       go('#/r/' + r.id);
-    } catch (x) { setErr(x.message); setBusy(''); }
+    } catch (x) { x.field ? show([x.message, x.field]) : setErr(x.message); setBusy(''); }
   };
   const openC = openTri === null ? data.triage : openTri;
   const pick = (c, reason, other) => { setData({ ...data, triage: c, reason, otherDx: other }); if (!other) setOpenTri(''); };
-  const F = (label, k, attrs = {}, hint) => html`<label class="f"><span>${label}${attrs.required ? ' *' : ''}</span>
+  const F = (label, k, attrs = {}, hint) => html`<label class=${fc(k)} id=${'f-' + k}><span>${label}${attrs.required ? ' *' : ''}</span>
     ${attrs.rows ? html`<textarea ...${attrs} value=${val(k)} onInput=${set(k)}></textarea>` : html`<input ...${attrs} value=${val(k)} onInput=${set(k)} />`}
-    ${hint && html`<small>${hint}</small>`}</label>`;
+    ${E(k)}${hint && html`<small>${hint}</small>`}</label>`;
   const eyeName = e => e === 'R' ? 'Right eye' : 'Left eye';
 
   const pages = [
@@ -476,8 +531,9 @@ function NewReferral({ d, sync }) {
         ${me.degree && html`<dt>Qualification</dt><dd>${me.degree}</dd>`}
       </dl>
       <button type="button" class="link" onClick=${() => { setEditMe(true); setData({ ...data, referrerConfirmed: false }); }}>Something wrong? Edit my details</button>
-      <label class="chk confirm"><input type="checkbox" checked=${!!data.referrerConfirmed} onChange=${e => setData({ ...data, referrerConfirmed: e.target.checked })} />
+      <label class=${fc('referrerConfirmed', 'chk confirm')} id="f-referrerConfirmed"><input type="checkbox" checked=${!!data.referrerConfirmed} onChange=${e => { setErr(''); setErrField(''); setData({ ...data, referrerConfirmed: e.target.checked }); }} />
         My details are correct. GSH will contact me on this number.</label>
+      ${E('referrerConfirmed')}
     </fieldset>`,
 
     // 2. patient: every field required
@@ -485,35 +541,36 @@ function NewReferral({ d, sync }) {
       ${F('Name', 'patientName', { required: true, autocomplete: 'off' })}
       ${F('Surname', 'patientSurname', { required: true, autocomplete: 'off' })}
       <label class="chk"><input type="checkbox" checked=${!!data.noId} onChange=${e => setData({ ...data, noId: e.target.checked })} /> No SA ID number</label>
-      ${!data.noId ? html`<label class="f"><span>SA ID number *</span>
+      ${!data.noId ? html`<label class=${fc('idNumber')} id="f-idNumber"><span>SA ID number *</span>
           <input inputmode="numeric" maxlength="13" value=${val('idNumber')} onInput=${set('idNumber')} class=${idInfo && idInfo.error && val('idNumber').length >= 13 ? 'bad' : ''} required />
           ${idInfo && (idInfo.error
             ? html`<small class=${val('idNumber').replace(/\s/g, '').length < 13 ? 'muted' : 'red-t'}>${idInfo.error}</small>`
-            : html`<small class="idok">✓ Born <b>${idInfo.dobText}</b> · <b>${idInfo.ageText}</b> · <b>${idInfo.sex}</b> · ${idInfo.citizenship}<br />Check this matches the patient.</small>`)}</label>`
-        : html`<label class="f"><span>Date of birth *</span><input type="date" required max=${new Date().toISOString().slice(0, 10)} value=${val('dob')} onInput=${set('dob')} />
-            ${dobAge && html`<small>Age: <b>${dobAge.text}</b></small>`}</label>
+            : !E('idNumber') && html`<small class="idok">✓ Born <b>${idInfo.dobText}</b> · <b>${idInfo.ageText}</b> · <b>${idInfo.sex}</b> · ${idInfo.citizenship}<br />Check this matches the patient.</small>`)}${E('idNumber')}</label>`
+        : html`<label class=${fc('dob')} id="f-dob"><span>Date of birth *</span><input type="date" required max=${new Date().toISOString().slice(0, 10)} value=${val('dob')} onInput=${set('dob')} />
+            ${dobAge && html`<small>Age: <b>${dobAge.text}</b></small>`}${E('dob')}</label>
           ${F('Reason there is no ID number', 'noIdReason', { required: true })}
-          <label class="f"><span>Foreign national? *</span><select onChange=${set('foreigner')} required>
-            <option value="">Choose…</option>${['Yes', 'No'].map(o => html`<option value=${o} selected=${val('foreigner') === o}>${o}</option>`)}</select></label>
+          <label class=${fc('foreigner')} id="f-foreigner"><span>Foreign national? *</span><select onChange=${set('foreigner')} required>
+            <option value="">Choose…</option>${['Yes', 'No'].map(o => html`<option value=${o} selected=${val('foreigner') === o}>${o}</option>`)}</select>${E('foreigner')}</label>
           ${data.foreigner === 'Yes' && F('Passport / permit / asylum document number', 'docNumber', { required: true }, 'Patient must bring this paperwork to GSH')}`}
-      <label class="f"><span>Sex *</span><select required onChange=${set('sex')}>
+      <label class=${fc('sex')} id="f-sex"><span>Sex *</span><select required onChange=${set('sex')}>
         <option value="">Choose…</option>${['Female', 'Male'].map(o => html`<option value=${o} selected=${val('sex') === o}>${o}</option>`)}</select>
-        ${sexClash && html`<small class="red-t">The ID number belongs to a ${idInfo.sex.toLowerCase()}. Check the ID number or the sex.</small>`}</label>
+        ${sexClash && !E('sex') && html`<small class="red-t">The ID number belongs to a ${idInfo.sex.toLowerCase()}. Check the ID number or the sex.</small>`}${E('sex')}</label>
       ${F('Hospital folder number', 'folderNumber', { required: true }, 'Type NEW if the patient has never been to GSH')}
       ${F('Patient cell number', 'patientPhone', { type: 'tel', required: true, placeholder: '082 123 4567' })}
       ${F('Home address', 'address', { required: true })}
-      <label class="f"><span>Suburb *</span>
+      <label class=${fc('suburb')} id="f-suburb"><span>Suburb *</span>
         <input list="suburbs" value=${val('suburb')} onInput=${set('suburb')} required autocomplete="off" placeholder="Start typing to search" />
         <datalist id="suburbs">${sugg.map(s => html`<option value=${s} />`)}</datalist>
         ${routes.length ? html`<small class=${routes.every(x => /Groote Schuur/.test(x)) ? '' : 'red-t'}>Referral path (CapeRefer): <b>${routes.join(' or ')}</b>
             ${!routes.some(x => /Groote Schuur/.test(x)) && html`<br />This area does not drain to Groote Schuur. Check before referring here.`}</small>`
           : D && val('suburb').length > 3 && html`<small>Not found in the CapeRefer drainage list. Check the spelling.</small>`}
+        ${E('suburb')}
       </label>
       ${F('Occupation', 'occupation', { required: true })}
     </fieldset>`,
 
     // 3. triage: compact colour rows; tap one to open its diagnoses (or Other + type)
-    () => html`<p class="muted">Tap a colour to see its diagnoses.</p>
+    () => html`<p class=${errField === 'triage' ? 'red-t' : 'muted'} id="f-triage">${errField === 'triage' ? '⚠ ' : ''}Tap a colour to see its diagnoses.</p>
       ${TRIAGE.map(c => {
         const open = openC === c, chosen = data.triage === c;
         return html`<div class=${'tri ' + c + (chosen ? ' on' : '') + (open ? ' open' : '')}>
@@ -529,7 +586,7 @@ function NewReferral({ d, sync }) {
               onClick=${() => pick(c, x, false)}>${x}</button>`)}
             <button type="button" class=${'dx' + (chosen && data.otherDx ? ' on' : '')}
               onClick=${() => pick(c, data.otherDx ? data.reason : '', true)}>Other (type diagnosis)</button>
-            ${chosen && data.otherDx && html`<input value=${val('reason')} onInput=${set('reason')} maxlength="300" placeholder="Type the diagnosis" ref=${focusEl} required />`}
+            ${chosen && data.otherDx && html`<label class=${fc('reason')} id="f-reason"><input value=${val('reason')} onInput=${set('reason')} maxlength="300" placeholder="Type the diagnosis" ref=${focusEl} required />${E('reason')}</label>`}
           </div>`}
         </div>`;
       })}
@@ -544,9 +601,9 @@ function NewReferral({ d, sync }) {
         ${['R', 'L'].map(e => {
           const k = e === 'R' ? 'vaRight' : 'vaLeft';
           return html`<div class="va">
-            <label class="f"><span>${eyeName(e)} *</span>
-              <select required onChange=${x => setData({ ...data, [k]: x.target.value, [k + 'Note']: '' })}>
-                <option value="">Choose…</option>${VA_OPTIONS.map(o => html`<option value=${o} selected=${val(k) === o}>${o}</option>`)}</select></label>
+            <label class=${fc(k)} id=${'f-' + k}><span>${eyeName(e)} *</span>
+              <select required onChange=${x => { if (errField === k) { setErr(''); setErrField(''); } setData({ ...data, [k]: x.target.value, [k + 'Note']: '' }); }}>
+                <option value="">Choose…</option>${VA_OPTIONS.map(o => html`<option value=${o} selected=${val(k) === o}>${o}</option>`)}</select>${E(k)}</label>
             ${val(k) === 'Cannot assess' ? F('Why can it not be assessed?', k + 'Note', { required: true, placeholder: 'e.g. child too young, patient sedated, eye padded' })
               : val(k + 'Note') && html`<small class="muted">${val(k + 'Note')}</small>`}
             <button type="button" class="btn alt sm" onClick=${() => setVaTest(e)}>👁 Test ${eyeName(e).toLowerCase()} on this phone</button>
@@ -564,7 +621,7 @@ function NewReferral({ d, sync }) {
         </ol></details>
         ${['R', 'L'].map(e => {
           const key = 'eye' + e, list = data[key] || [];
-          return html`<div class="slot"><b>${eyeName(e)} close-up *</b>
+          return html`<div class=${fc(key, 'slot')} id=${'f-' + key}><b>${eyeName(e)} close-up *</b>${E(key)}
             <div class="atts">${list.map((f, i) => html`<div class="thumb"><${Att} f=${f} /><button type="button" class="link" onClick=${() => drop(key, i)}>remove</button></div>`)}</div>
             <label class="btn alt sm">📷 ${list.length ? 'Add another' : 'Take or choose photo'}<input type="file" hidden multiple accept="image/*" onChange=${attachTo(key)} /></label>
           </div>`;
@@ -589,7 +646,7 @@ function NewReferral({ d, sync }) {
     ${step === 0 && editMe ? html`<${ProfileForm} me=${me} onCancel=${() => setEditMe(false)} onDone=${async () => { await sync(true); setEditMe(false); }} />`
     : html`<form onSubmit=${next}>
       ${pages[step]()}
-      ${err && html`<div class="alert">${err}</div>`}
+      ${err && html`<div class="alert" role="alert">${err}${errField && html` <button type="button" class="link" onClick=${toField}>Show me</button>`}</div>`}
       <div class="row">
         ${step > 0 ? html`<button type="button" class="btn alt" onClick=${() => goStep(step - 1)}>‹ Back</button>` : html`<span></span>`}
         <button class="btn" disabled=${!!busy}>${busy || (step < 3 ? 'Next ›' : 'Send referral')}</button>

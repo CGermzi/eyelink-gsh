@@ -103,7 +103,7 @@
       LockService: { getScriptLock: function () { return { hasLock: function () { return held; }, waitLock: function () { held = true; }, releaseLock: function () { held = false; } }; } },
       Utilities: {
         DigestAlgorithm: { SHA_256: 'SHA_256' }, Charset: { UTF_8: 'UTF_8' },
-        getUuid: uuid,
+        getUuid: uuid, sleep: function () {},
         computeDigest: function (alg, s) { return sha256(String(s)).map(function (b) { return b > 127 ? b - 256 : b; }); },
         base64Encode: function (x) { return b64enc(x); }, base64Decode: function (s) { return b64dec(s); },
         base64EncodeWebSafe: function (x) { return b64enc(x).replace(/\+/g, '-').replace(/\//g, '_'); },

@@ -31,7 +31,7 @@
       const r = post(action, data); if (r.error) throw new Error(action + ': ' + r.error); return r;
     };
     const realFetch = window.fetch;
-    window.fetch = async (url, o) => url === CONFIG.API_URL ? { json: async () => JSON.parse(doPost({ postData: { contents: o.body } }).body) } : realFetch(url, o);
+    window.fetch = async (url, o) => url === CONFIG.API_URL ? (b => ({ json: async () => JSON.parse(b), text: async () => b }))(doPost({ postData: { contents: o.body } }).body) : realFetch(url, o);
 
     // seed
     PropertiesService.getScriptProperties().setProperty('OWNER_EMAIL', 'owner@example.com');

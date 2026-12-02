@@ -2,7 +2,7 @@
 // Every request is a POST {action, token, ...} from the web app; see PUBLIC / AUTHED below.
 
 var TABS = {
-  Users: ['id', 'created', 'email', 'salt', 'hash', 'name', 'surname', 'role', 'status', 'phone', 'institution', 'profession', 'hpcsa', 'degree', 'pushTokens', 'approvedBy'],
+  Users: ['id', 'created', 'email', 'salt', 'hash', 'name', 'surname', 'role', 'status', 'phone', 'institution', 'profession', 'hpcsa', 'degree', 'pushTokens', 'approvedBy', 'about', 'photo'],
   Referrals: ['id', 'created', 'updated', 'triage', 'status', 'referrerId', 'referrer', 'referrerInstitution', 'referrerPhone',
     'patientName', 'patientSurname', 'idNumber', 'dob', 'sex', 'age', 'noIdReason', 'foreigner', 'docNumber', 'folderNumber', 'address', 'suburb', 'facility', 'occupation', 'patientPhone',
     'reason', 'vaRight', 'vaRightNote', 'vaLeft', 'vaLeftNote', 'clinicalSummary', 'questions', 'assigneeId', 'assignee', 'acceptedAt', 'apptDate', 'clinic', 'advice', 'firstResponseAt', 'escalatedAt',
@@ -220,11 +220,25 @@ var AUTHED = {
     var phone = normPhone(r.phone), staff = u.role !== 'referrer';
     need_(r, ['name', 'surname'].concat(staff ? [] : ['institution', 'profession']));
     if (!phone) throw new Error('Enter a valid cell number');
-    var patch = { name: clean_(r.name), surname: clean_(r.surname), phone: phone, hpcsa: clean_(r.hpcsa), degree: clean_(r.degree) };
+    var patch = { name: clean_(r.name), surname: clean_(r.surname), phone: phone, hpcsa: clean_(r.hpcsa), degree: clean_(r.degree), about: clean_(r.about, 1000) };
     if (!staff) { patch.institution = clean_(r.institution); patch.profession = clean_(r.profession); }   // staff institution/role are set by approval
     set_('Users', u._row, patch);
     cache_().remove('u:' + u.id);
     statusChanged_();   // on-call name/phone may have changed
+    return { me: pub_(user_(u.id)) };
+  },
+
+  // profile photo: an image this user uploaded (uploadFile), or '' to remove it
+  setPhoto: function (r, u) {
+    var id = String(r.id || '');
+    if (id) {
+      var f = DriveApp.getFileById(id), meta = JSON.parse(f.getDescription() || '{}');
+      if (meta.by !== u.id || !/^image\//.test(f.getMimeType())) throw new Error('Choose a photo');
+      meta.profile = true;   // any logged-in user may view profile photos
+      f.setDescription(JSON.stringify(meta));
+    }
+    set_('Users', u._row, { photo: id });
+    cache_().remove('u:' + u.id);
     return { me: pub_(user_(u.id)) };
   },
 
@@ -249,7 +263,7 @@ var AUTHED = {
 
   getFile: function (r, u) {
     var f = DriveApp.getFileById(r.id), meta = JSON.parse(f.getDescription() || '{}');
-    var ok = meta.by === u.id || u.role !== 'referrer' || (meta.refs || []).some(function (id) {
+    var ok = meta.by === u.id || meta.profile || u.role !== 'referrer' || (meta.refs || []).some(function (id) {
       var ref = find_('Referrals', 'id', id); return ref && canView_(u, ref);
     });
     if (!ok) throw new Error('Not allowed');
@@ -828,7 +842,7 @@ function user_(id) {
 }
 
 function pub_(u) {
-  return { id: u.id, name: displayName(u), first: u.name, surname: u.surname, role: u.role, email: u.email, phone: u.phone, institution: u.institution, profession: u.profession, hpcsa: u.hpcsa, degree: u.degree };
+  return { id: u.id, name: displayName(u), first: u.name, surname: u.surname, role: u.role, email: u.email, phone: u.phone, institution: u.institution, profession: u.profession, hpcsa: u.hpcsa, degree: u.degree, about: u.about, photo: u.photo };
 }
 
 function staffIds_() {

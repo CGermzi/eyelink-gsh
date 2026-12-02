@@ -178,6 +178,7 @@ function Header({ d, hash }) {
       <a href=${staff ? '#/oncall' : '#'} class=${'pill ' + (st.online ? 'ok' : 'off')}>
         ${st.online ? 'Receiving' : 'Offline'}${st.online && staff ? ' · ' + st.oncall.name.split(' (')[0] : ''}
       </a>
+      <a href="#/me" class=${'me-btn' + (hash === '#/me' ? ' on' : '')} aria-label="My profile" title="My profile"><${Avatar} u=${d.me} size=${36} /></a>
     </div>
     ${st.demo && html`<div class="demo-bar">DEMO MODE: anyone can send test referrals to all staff, at any hour</div>`}
     <nav>
@@ -185,7 +186,6 @@ function Header({ d, hash }) {
       ${staff && tab('#/oncall', 'On call')}
       ${d.me.role === 'consultant' && tab('#/approvals', 'Approvals', d.pending)}
       ${d.me.role === 'consultant' && tab('#/stats', 'Stats')}
-      ${tab('#/me', 'Me')}
     </nav>
   </header>`;
 }
@@ -731,6 +731,7 @@ function ProfileForm({ me, onDone, onCancel }) {
       ${prof === 'Other' && field('Your profession', 'professionOther', PROFESSIONS.includes(me.profession) ? '' : me.profession, { required: true })}`}
     ${field('HPCSA number', 'hpcsa', me.hpcsa)}
     ${field('Degree / qualification', 'degree', me.degree)}
+    <label class="f"><span>About me</span><textarea name="about" rows="4" maxlength="1000" placeholder="Special interests, qualifications, practice address, hours, how best to reach you">${me.about || ''}</textarea></label>
     ${err && html`<div class="alert">${err}</div>`}
     <div class="row"><button type="button" class="btn alt" onClick=${onCancel}>Cancel</button>
       <button class="btn" disabled=${busy}>${busy ? 'Saving…' : 'Save my details'}</button></div>
@@ -1025,14 +1026,68 @@ function Approvals({ d, sync }) {
 
 // ---------- me ----------
 
+// Profile photo or initials; photos are private Drive files, fetched once and cached like attachments.
+function Avatar({ u, size = 36 }) {
+  const [url, setUrl] = useState(u.photo ? fileCache.get(u.photo) : null);
+  useEffect(() => {
+    if (!u.photo || fileCache.get(u.photo)) { setUrl(u.photo ? fileCache.get(u.photo) : null); return; }
+    api('getFile', { id: u.photo }).then(r => {
+      const bin = atob(r.data), a = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
+      const x = URL.createObjectURL(new Blob([a], { type: r.mime }));
+      fileCache.set(u.photo, x); setUrl(x);
+    }).catch(() => setUrl(null));
+  }, [u.photo]);
+  const initials = ((u.first || u.name || '?')[0] + (u.surname || '')[0]).toUpperCase();
+  return url ? html`<img class="avatar" src=${url} alt="" style=${{ width: size + 'px', height: size + 'px' }} />`
+    : html`<span class="avatar initials" style=${{ width: size + 'px', height: size + 'px', fontSize: size * 0.4 + 'px' }} aria-hidden="true">${initials}</span>`;
+}
+
+// Square-crop and shrink a photo on the phone (256 px JPEG) before uploading.
+async function squarePhoto(file) {
+  const bmp = await createImageBitmap(file), side = Math.min(bmp.width, bmp.height), c = document.createElement('canvas');
+  c.width = c.height = 256;
+  c.getContext('2d').drawImage(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side, 0, 0, 256, 256);
+  return { name: 'profile.jpg', mime: 'image/jpeg', data: c.toDataURL('image/jpeg', 0.85).split(',')[1] };
+}
+
 function Me({ d, sync }) {
-  const u = d.me, [edit, setEdit] = useState(false);
+  const u = d.me, [edit, setEdit] = useState(false), [busy, setBusy] = useState('');
   if (edit) return html`<main><${ProfileForm} me=${u} onCancel=${() => setEdit(false)} onDone=${async () => { await sync(true); setEdit(false); }} /></main>`;
   const logout = async () => { try { await api('logout'); } catch (e) {} localStorage.removeItem('token'); location.hash = ''; location.reload(); };
+  const photo = async e => {
+    const f = e.target.files[0]; e.target.value = '';
+    if (!f) return;
+    setBusy('Uploading photo…');
+    try { const up = await api('uploadFile', await squarePhoto(f)); await api('setPhoto', { id: up.file.id }); await sync(true); } catch (x) { alert(x.message); }
+    setBusy('');
+  };
+  const removePhoto = async () => { setBusy('Removing…'); try { await api('setPhoto', { id: '' }); await sync(true); } catch (x) { alert(x.message); } setBusy(''); };
   return html`<main>
-    <div class="card"><h2>${u.name}</h2>
-      <p>${u.email}<br />${u.phone}<br />${u.institution}${u.hpcsa ? html`<br />HPCSA ${u.hpcsa}` : ''}${u.degree ? html`<br />${u.degree}` : ''}</p>
-      <button class="link" onClick=${() => setEdit(true)}>Edit my details</button></div>
+    <div class="card profile">
+      <${Avatar} u=${u} size=${96} />
+      <div class="grow">
+        <h2>${u.first} ${u.surname}</h2>
+        <small class="muted">${ROLES[u.role] || u.profession || 'Referrer'} · ${u.institution}</small>
+        <div class="row">
+          <label class="btn alt sm">📷 ${u.photo ? 'Change photo' : 'Add photo'}<input type="file" hidden accept="image/*" onChange=${photo} /></label>
+          ${u.photo && html`<button type="button" class="link" onClick=${removePhoto}>Remove</button>`}
+        </div>
+        ${busy && html`<small class="muted">${busy}</small>`}
+      </div>
+    </div>
+    <div class="card">
+      <dl>
+        <dt>Email</dt><dd>${u.email}</dd>
+        <dt>Cell</dt><dd>${u.phone}</dd>
+        <dt>Place of work</dt><dd>${u.institution}</dd>
+        ${u.profession && html`<dt>Profession</dt><dd>${u.profession}</dd>`}
+        ${u.hpcsa && html`<dt>HPCSA</dt><dd>${u.hpcsa}</dd>`}
+        ${u.degree && html`<dt>Qualification</dt><dd>${u.degree}</dd>`}
+      </dl>
+      ${u.about ? html`<p class="pre">${u.about}</p>` : html`<p class="muted"><small>Add something about yourself (interests, practice address, hours) with Edit my details.</small></p>`}
+      <button class="btn alt sm" onClick=${() => setEdit(true)}>Edit my details</button>
+    </div>
     <button class="btn big" onClick=${enablePush}>🔔 Turn on notifications for this phone</button>
     <p class="muted"><small>iPhone: open this page in Safari, tap Share, then "Add to Home Screen", and turn on notifications from the home-screen app.</small></p>
     <button class="btn alt" onClick=${logout}>Log out</button>

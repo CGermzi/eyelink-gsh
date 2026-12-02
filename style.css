@@ -137,3 +137,8 @@ dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margi
 .grade { display: inline-flex; align-items: center; justify-content: center; min-width: 30px; height: 30px; border-radius: 8px; font-weight: 700; color: #fff; }
 .grade.good { background: var(--green); } .grade.warn { background: #b26a00; } .grade.bad { background: var(--red); }
 .idok { display: block; background: #e8f5e9; color: #1b4d20; border-radius: 6px; padding: 6px 8px; margin-top: 4px; }
+.me-btn { display: inline-flex; border-radius: 50%; margin-left: 8px; outline-offset: 2px; } .me-btn.on .avatar { box-shadow: 0 0 0 3px var(--blue); }
+.bar { gap: 8px; } .bar .pill { margin-left: auto; }
+.avatar { border-radius: 50%; object-fit: cover; flex: none; display: inline-flex; }
+.avatar.initials { align-items: center; justify-content: center; background: var(--blue); color: #fff; font-weight: 700; }
+.profile { display: flex; gap: 14px; align-items: center; } .profile h2 { margin: 0 0 2px; }

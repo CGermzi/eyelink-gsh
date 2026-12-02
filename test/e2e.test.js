@@ -297,4 +297,14 @@ ok('revoke', { token: owner, id: alUser.id });
 fails('sync', { token: al }, /AUTH/);
 fails('login', { email: 'al@example.com', password: 'newpass99' }, /not active/);
 
+// profile: photo + about
+const pic = ok('uploadFile', { token: owner, name: 'profile.jpg', mime: 'image/jpeg', data: Buffer.from('face').toString('base64') }).file;
+const optPdf = ok('uploadFile', { token: opt, name: 'x.pdf', mime: 'application/pdf', data: Buffer.from('p').toString('base64') }).file;
+fails('setPhoto', { token: owner, id: optPdf.id }, /Choose a photo/);
+assert.strictEqual(ok('setPhoto', { token: owner, id: pic.id }).me.photo, pic.id);
+const optTok = ok('login', { email: 'optom@example.com', password: 'newpass12' }).token;
+assert(ok('getFile', { token: optTok, id: pic.id }).data, 'anyone logged in can see a profile photo');
+assert.strictEqual(ok('updateProfile', { token: optTok, name: 'Olive', surname: 'Optom', phone: '083 111 2222', institution: 'Obs Eye Care', profession: 'Optometrist', about: 'Glaucoma interest. Mon-Fri 8-5.' }).me.about, 'Glaucoma interest. Mon-Fri 8-5.');
+assert.strictEqual(ok('setPhoto', { token: owner, id: '' }).me.photo, '', 'photo removed');
+
 console.log('e2e passed');

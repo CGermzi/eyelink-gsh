@@ -795,6 +795,7 @@ function auth_(token) {
   if (!uid) {
     var s = find_('Sessions', 'tokenHash', th);
     if (!s || s.expires < Date.now()) throw new Error('AUTH');
+    if (s.expires - Date.now() < 150 * 864e5) set_('Sessions', s._row, { expires: new Date(Date.now() + SESSION_DAYS * 864e5) });   // stays logged in while used
     uid = s.userId;
     c.put('s:' + th, uid, 21600);
   }
@@ -830,9 +831,10 @@ function findInvite_(phone, surname) {
   return read_('Invites').filter(function (x) { return !x.usedBy && invitePhone_(x.phone) === phone && key(x.surname) === sn; })[0] || null;
 }
 
+var SESSION_DAYS = 180;   // logged out after 180 days without opening the app (or Log out / Remove access)
 function session_(u) {
   var t = Utilities.getUuid() + Utilities.getUuid();
-  append_('Sessions', { tokenHash: sha_(t), userId: u.id, expires: new Date(Date.now() + 30 * 864e5) });
+  append_('Sessions', { tokenHash: sha_(t), userId: u.id, expires: new Date(Date.now() + SESSION_DAYS * 864e5) });
   return { token: t };
 }
 

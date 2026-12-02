@@ -106,7 +106,7 @@ async function enablePush() {
 
 function App() {
   const [token, setToken] = useState(localStorage.getItem('token'));
-  if (!token) return html`<${Auth} onToken=${t => { localStorage.setItem('token', t); setToken(t); }} />`;
+  if (!token) return html`<${Auth} onToken=${t => { localStorage.setItem('token', t); try { navigator.storage.persist(); } catch (e) {} setToken(t); }} />`;
   return html`<${Main} />`;
 }
 
@@ -1181,12 +1181,13 @@ function Auth({ onToken }) {
     <p class="muted">Referrals to Groote Schuur Hospital Ophthalmology</p>
     ${mode === 'pending' ? html`<div class="card"><b>Account awaiting approval</b><p>A GSH Ophthalmology consultant needs to approve your staff account. You'll get an email when it's approved.</p>
         <button class="link" onClick=${() => setMode('login')}>Back to log in</button></div>`
-    : mode === 'login' ? html`<form class="card" onSubmit=${submit(async f => done(await api('login', f)))}>
-        ${field('Email or cell number', 'email', { required: true, autocomplete: 'username', autocapitalize: 'off' })}
+    : mode === 'login' ? html`<form class="card" onSubmit=${submit(async f => { localStorage.setItem('lastLogin', f.email.trim()); done(await api('login', f)); })}>
+        ${field('Email or cell number', 'email', { required: true, autocomplete: 'username', autocapitalize: 'off', value: localStorage.getItem('lastLogin') || '' })}
         ${field('Password', 'password', { type: 'password', required: true, autocomplete: 'current-password' })}
         <button class="btn big" disabled=${busy}>Log in</button>
         <div class="row"><button type="button" class="link" onClick=${() => setMode('signup')}>Create account</button>
           <button type="button" class="link" onClick=${() => setMode('reset')}>Forgot password?</button></div>
+        ${navigator.standalone === false && html`<p class="muted"><small><b>Stay logged in on iPhone:</b> open this page in Safari (not inside another app), tap Share, then "Add to Home Screen", and use EyeLink from that icon.</small></p>`}
       </form>`
     : mode === 'signup' && !signEmail ? html`<form class="card" onSubmit=${sendCode}>
         <p><b>Create account</b><br /><small class="muted">First we email you a code to confirm your address.</small></p>

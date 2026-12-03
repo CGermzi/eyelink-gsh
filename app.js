@@ -697,6 +697,7 @@ function NewReferral({ d, sync }) {
     ${attrs.rows ? html`<textarea ...${attrs} value=${val(k)} onInput=${set(k)}></textarea>` : html`<input ...${attrs} value=${val(k)} onInput=${set(k)} />`}
     ${E(k)}${hint && html`<small>${hint}</small>`}</label>`;
   const eyeName = e => e === 'R' ? 'Right eye' : 'Left eye';
+  const showExample = () => openViewer([{ src: kitUrl('photo'), name: 'Example of a good eye photo' }], 0);
 
   const pages = [
     // 1. confirm the referrer's own details
@@ -791,6 +792,8 @@ function NewReferral({ d, sync }) {
         })}
       </fieldset>
       <fieldset><legend>Eye photos *</legend>
+        <button type="button" class="example big" onClick=${showExample}><img src=${kitUrl('photo')} alt="Example of a good eye photo" />
+          <span><b>✓ What a good eye photo looks like</b><small>Close up, sharp, no flash glare, the eye fills the photo. Tap to enlarge.</small></span></button>
         <details class="howto"><summary>How to take a good eye photo</summary><ol>
           <li>Use the phone's <b>back camera</b> and turn the <b>flash off</b> (flash causes glare).</li>
           <li>Use a <b>second light source</b>: a colleague's phone torch or a pen torch held to the side, about 45°, so the cornea and iris are lit without a reflection over the pupil.</li>
@@ -802,7 +805,7 @@ function NewReferral({ d, sync }) {
         ${['R', 'L'].map(e => {
           const key = 'eye' + e, list = data[key] || [];
           return html`<div class=${fc(key, 'slot')} id=${'f-' + key}><div class="row"><b>${eyeName(e)} close-up *</b>
-              <button type="button" class="example" onClick=${() => openViewer([{ src: kitUrl('photo'), name: 'Example of a good eye photo' }], 0)}><img src=${kitUrl('photo')} alt="Example of a good eye photo" /><small>Example</small></button></div>${E(key)}
+              <button type="button" class="example" onClick=${showExample}><img src=${kitUrl('photo')} alt="Example of a good eye photo" /><small>Good example</small></button></div>${E(key)}
             <div class="atts">${list.map((f, i) => html`<div class="thumb"><${Att} f=${f} /><button type="button" class="link" onClick=${() => drop(key, i)}>remove</button></div>`)}</div>
             <label class="btn alt sm">📷 ${list.length ? 'Add another' : 'Take or choose photo'}<input type="file" hidden multiple accept="image/*" onChange=${attachTo(key)} /></label>
           </div>`;

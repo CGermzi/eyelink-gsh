@@ -53,6 +53,14 @@ fails('signup', { name: 'N', surname: 'C', email: 'nocode@example.com', phone: '
 post('signupCode', { email: 'nocode@example.com' });
 fails('signup', { name: 'N', surname: 'C', email: 'nocode@example.com', phone: '0820000009', password: 'password1', institution: 'a', profession: 'b', code: '000000' }, /Wrong email code/);
 
+// --- support form: goes to the support address (owner if none set), reply-to the sender, rate limited ---
+fails('support', { name: 'Pat', contact: 'pat@example.com' }, /Missing/);
+for (let i = 0; i < 3; i++) post('support', { name: 'Pat', contact: 'Pat@Example.com', message: 'Cannot log in ' + i, who: 'not logged in' });
+let sm = gas.outbox.at(-1);
+assert(sm.to === 'owner@example.com' && /support: Pat/.test(sm.subject) && /Cannot log in 2/.test(sm.body) && sm.opts.replyTo === 'pat@example.com' && sm.opts.name === 'EyeLink GSH', 'support email');
+assert(/Too many/.test(post('support', { name: 'Pat', contact: 'pat@example.com', message: 'again' }).error), 'support rate limit');
+assert(gas.outbox.filter(m => /sign-up code/.test(m.subject)).every(m => m.opts.name === 'EyeLink GSH'), 'app emails show as EyeLink GSH');
+
 // --- accounts ---
 const owner = ok('signup', { name: 'Casper', surname: 'G', email: 'Owner@Example.com', phone: '082 000 0001', password: 'password1' }).token;
 const opt = ok('signup', { name: 'Olive', surname: 'Optom', email: 'optom@example.com', phone: '0820000002', password: 'password2', institution: 'Spec Savers Obs', profession: 'Optometrist', hpcsa: 'OP123' }).token;

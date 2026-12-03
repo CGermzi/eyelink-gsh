@@ -117,7 +117,7 @@
         createFolder: function () { return folder; }, getFolderById: function () { return folder; },
         getFileById: function (id) { if (!files[id]) throw new Error('No file ' + id); return files[id]; }
       },
-      MailApp: { sendEmail: function (to, subject, body) { outbox.push({ to: to, subject: subject, body: body }); } },
+      MailApp: { sendEmail: function (to, subject, body, o) { outbox.push({ to: to, subject: subject, body: body, opts: o || {} }); } },
       ContentService: { MimeType: { JSON: 'json' }, createTextOutput: function (s) { return { body: s, setMimeType: function () { return this; } }; } },
       UrlFetchApp: { fetch: function () { return { getContentText: function () { return '{}'; } }; }, fetchAll: function () { return []; } },
       ScriptApp: { getProjectTriggers: function () { return []; }, deleteTrigger: function () {}, newTrigger: function () { var t = { timeBased: function () { return t; }, everyMinutes: function () { return t; }, create: function () { return t; } }; return t; } }

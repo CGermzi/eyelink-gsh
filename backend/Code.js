@@ -22,7 +22,8 @@ var DEFAULT_SETTINGS = {
   offline_message: 'GSH Ophthalmology is not receiving referrals right now. For RED ophthalmic emergencies, phone the ophthalmology registrar on call via the GSH switchboard: 021 404 9111.',
   auto_reply: 'Thank you for your referral to GSH Ophthalmology. We handle high volumes while running a clinical service, so please bear with us.',
   app_url: '',
-  extra_holidays: ''   // comma-separated yyyy-MM-dd, e.g. election days
+  extra_holidays: '',   // comma-separated yyyy-MM-dd, e.g. election days
+  support_email: ''     // where the in-app support form goes (Sheet only, never shown to users); blank = OWNER_EMAIL
 };
 
 // ---------- HTTP ----------
@@ -47,6 +48,21 @@ function doPost(e) {
 var PUBLIC = {
   status: function () { var s = status_(); return { status: { online: s.online, message: s.message } }; },   // no names/phones before login
 
+  // in-app support form: works logged out too. The support address stays on the server.
+  support: function (r) {
+    need_(r, ['name', 'contact', 'message']);
+    var contact = clean_(r.contact, 100), c = cache_(), k = 'support:' + contact.toLowerCase(), n = +(c.get(k) || 0), all = +(c.get('support:all') || 0);
+    if (n >= 3 || all >= 30) throw new Error('Too many messages. Try again in an hour.');
+    c.put(k, String(n + 1), 3600); c.put('support:all', String(all + 1), 3600);
+    var to = normEmail_(setting_('support_email')) || normEmail_(prop_('OWNER_EMAIL'));
+    if (!to) throw new Error('Support is not set up yet');
+    var replyTo = normEmail_(contact);
+    mail_(to, 'EyeLink GSH support: ' + clean_(r.name, 80), 'From: ' + clean_(r.name, 80) + '\nContact: ' + contact + '\nSigned in as: ' + clean_(r.who, 120) +
+      '\n\n' + clean_(r.message, 3000), replyTo ? { replyTo: replyTo } : {});
+    log_('support request', null, contact, '');
+    return { ok: true };
+  },
+
   // step 1 of sign-up: email a 6-digit code to prove the address works
   signupCode: function (r) {
     var email = normEmail_(r.email), c = cache_(), k = 'sotpsent:' + email, n = +(c.get(k) || 0);
@@ -58,7 +74,7 @@ var PUBLIC = {
     var code = String(parseInt(Utilities.getUuid().replace(/-/g, '').slice(0, 12), 16) % 1000000).padStart(6, '0');
     c.put('sotp:' + email, sha_(code), 1800);
     c.remove('sotptry:' + email);
-    MailApp.sendEmail(email, 'EyeLink GSH sign-up code', 'Your EyeLink GSH sign-up code is ' + code + '\n\nIt expires in 30 minutes. If you did not ask for this, ignore this email.');
+    mail_(email, 'EyeLink GSH sign-up code', 'Your EyeLink GSH sign-up code is ' + code + '\n\nIt expires in 30 minutes. If you did not ask for this, ignore this email.');
     return { ok: true };
   },
 
@@ -125,7 +141,7 @@ var PUBLIC = {
     c.put(k, String(n + 1), 900);
     if (!find_('Users', 'email', email)) return { ok: true };
     var code = resetCode_(email, 900);
-    MailApp.sendEmail(email, 'EyeLink GSH password reset code', 'Your EyeLink GSH reset code is ' + code + '\n\nIt expires in 15 minutes. If you did not ask for this, ignore this email.');
+    mail_(email, 'EyeLink GSH password reset code', 'Your EyeLink GSH reset code is ' + code + '\n\nIt expires in 15 minutes. If you did not ask for this, ignore this email.');
     return { ok: true };
   },
 
@@ -526,7 +542,7 @@ var AUTHED = {
     cache_().remove('u:' + t.id);
     t.role = r.role;
     log_('approve', u, t, ROLES[r.role]);
-    MailApp.sendEmail(t.email, 'EyeLink GSH account approved', 'Hi ' + t.name + ',\n\nYour EyeLink GSH account (' + ROLES[r.role] + ') has been approved. You can now log in.');
+    mail_(t.email, 'EyeLink GSH account approved', 'Hi ' + t.name + ',\n\nYour EyeLink GSH account (' + ROLES[r.role] + ') has been approved. You can now log in.');
     bump_();
     return { ok: true };
   },
@@ -1072,6 +1088,10 @@ function once_(r, u) {
   try { var out = AUTHED[r.action](r, u); } catch (e) { c.remove(k); throw e; }
   c.put(k, r.action === 'submitReferral' ? JSON.stringify(out) : '1', 21600);
   return out;
+}
+function mail_(to, subject, body, opts) {   // every app email shows as from "EyeLink GSH"
+  var o = { name: 'EyeLink GSH' }; for (var x in opts || {}) o[x] = opts[x];
+  MailApp.sendEmail(to, subject, body, o);
 }
 function clean_(s, max) { return String(s == null ? '' : s).trim().slice(0, max || 300); }
 function normEmail_(e) { e = String(e || '').trim().toLowerCase(); return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e) ? e : ''; }

@@ -1325,8 +1325,32 @@ function Me({ d, sync }) {
     </div>
     <button class="btn big" onClick=${enablePush}>🔔 Turn on notifications for this phone</button>
     <p class="muted"><small>iPhone: open this page in Safari, tap Share, then "Add to Home Screen", and turn on notifications from the home-screen app.</small></p>
+    <${Support} me=${u} />
     <button class="btn alt" onClick=${logout}>Log out</button>
   </main>`;
+}
+
+// Support form: the message is emailed to the support address, which only the server knows.
+function Support({ me, open: start, onClose }) {
+  const [open, setOpen] = useState(!!start), [busy, setBusy] = useState(false), [msg, setMsg] = useState('');
+  if (!open) return html`<button type="button" class="btn alt" onClick=${() => setOpen(true)}>✉️ Contact support</button>`;
+  const close = () => { setOpen(false); setMsg(''); onClose && onClose(); };
+  const send = async e => {
+    e.preventDefault(); setBusy(true); setMsg('');
+    const f = Object.fromEntries(new FormData(e.target));
+    try { await api('support', { ...f, who: me ? me.name + ' (' + me.email + ')' : 'not logged in' }); e.target.reset(); setMsg("Sent. We'll get back to you by email or phone."); }
+    catch (x) { setMsg(x.message); }
+    setBusy(false);
+  };
+  return html`<form class="card" onSubmit=${send}>
+    <h3>Contact support</h3>
+    <p class="muted"><small>Problems logging in, a bug, or a question about EyeLink. For patient emergencies phone the GSH switchboard: 021 404 9111.</small></p>
+    <label class="f"><span>Your name *</span><input name="name" required value=${me ? (me.first || '') + ' ' + me.surname : ''} /></label>
+    <label class="f"><span>Email or cell number to reach you *</span><input name="contact" required value=${me ? me.email : ''} /></label>
+    <label class="f"><span>Message *</span><textarea name="message" rows="5" required maxlength="3000"></textarea></label>
+    <div class="row"><button type="button" class="btn alt" onClick=${close}>Close</button><button class="btn" disabled=${busy}>${busy ? 'Sending…' : 'Send'}</button></div>
+    ${msg && html`<div class="alert">${msg}</div>`}
+  </form>`;
 }
 
 // ---------- login / sign up / reset ----------
@@ -1351,13 +1375,15 @@ function Auth({ onToken }) {
     setSignEmail(f.email.trim());
     setMsg('A 6-digit code has been emailed to ' + f.email.trim() + '. Check your spam folder if it does not arrive.');
   });
-  const field = (label, name, attrs = {}) => html`<label class="f"><span>${label}${attrs.required ? ' *' : ''}</span><input name=${name} ...${attrs} /></label>`;
+  // key: a new step's box (e.g. the code) must not reuse the previous step's box and keep its text (the email)
+  const field = (label, name, attrs = {}) => html`<label class="f" key=${name}><span>${label}${attrs.required ? ' *' : ''}</span><input name=${name} ...${attrs} /></label>`;
 
   return html`<div class="auth">
     <img src="ophthalmology-logo.png" class="logo" alt="UCT Ophthalmology" />
     <h1>EyeLink <span>GSH</span></h1>
     <p class="muted">Referrals to Groote Schuur Hospital Ophthalmology</p>
-    ${mode === 'pending' ? html`<div class="card"><b>Account awaiting approval</b><p>A GSH Ophthalmology consultant needs to approve your staff account. You'll get an email when it's approved.</p>
+    ${mode === 'support' ? html`<${Support} open=${true} onClose=${() => setMode('login')} />`
+    : mode === 'pending' ? html`<div class="card"><b>Account awaiting approval</b><p>A GSH Ophthalmology consultant needs to approve your staff account. You'll get an email when it's approved.</p>
         <button class="link" onClick=${() => setMode('login')}>Back to log in</button></div>`
     : mode === 'login' ? html`<form class="card" onSubmit=${submit(async f => { localStorage.setItem('lastLogin', f.email.trim()); done(await api('login', f)); })}>
         ${field('Email or cell number', 'email', { required: true, autocomplete: 'username', autocapitalize: 'off', value: localStorage.getItem('lastLogin') || '' })}
@@ -1404,6 +1430,7 @@ function Auth({ onToken }) {
         <button class="btn big" disabled=${busy}>${resetEmail ? 'Set new password' : 'Email me a code'}</button>
         <button type="button" class="link" onClick=${() => { setMode('login'); setResetEmail(''); }}>Back to log in</button>
       </form>`}
+    ${mode !== 'support' && html`<button type="button" class="link" onClick=${() => { setMode('support'); setMsg(''); }}>Need help? Contact support</button>`}
     ${msg && html`<div class="alert">${msg}${/already registered/.test(msg) && html`<br /><button type="button" class="btn" onClick=${() => { setMode('reset'); setMsg(''); }}>Forgot password?</button>`}</div>`}
   </div>`;
 }

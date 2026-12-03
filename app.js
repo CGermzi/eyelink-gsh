@@ -106,14 +106,24 @@ async function enablePush() {
 
 function App() {
   const [token, setToken] = useState(localStorage.getItem('token'));
-  if (!token) return html`<${Auth} onToken=${t => { localStorage.setItem('token', t); try { navigator.storage.persist(); } catch (e) {} setToken(t); }} />`;
+  if (!token) return html`<${Auth} onToken=${t => { forgetFiles(); localStorage.setItem('token', t); try { navigator.storage.persist(); } catch (e) {} setToken(t); }} />`;
   return html`<${Main} />`;
 }
 
-const threads = new Map();   // last copy of each referral opened this visit: shown instantly next time, then refreshed
+const threads = new Map();   // last copy of each referral's chat this visit: shown instantly on open, then refreshed
+let preloading = false;
+async function preload(d) {
+  if (preloading || document.hidden) return;
+  preloading = true;
+  const want = d.refs.filter(r => !r.archived && (r.mine || d.me.role === 'referrer'))
+    .filter(r => { const t = threads.get(r.id); return !t || (t.ref.lastMsgAt || 0) !== (r.lastMsgAt || 0) || t.ref.status !== r.status; })
+    .sort((a, b) => (b.lastMsgAt || b.created) - (a.lastMsgAt || a.created)).slice(0, 8);   // ponytail: newest 8 per sync; raise if lists get long
+  for (const r of want) { try { threads.set(r.id, await api('peek', { id: r.id })); } catch (e) { break; } }
+  preloading = false;
+}
 function Main() {
   const hash = useHash();
-  const [d, setD] = useState(null);
+  const [d, setD] = useState(() => { try { return JSON.parse(localStorage.getItem('last')); } catch (e) { return null; } });   // last list on this phone: shown at once
   const [thread, setThread] = useState(null);
   const openId = (hash.match(/^#\/r\/(.+)/) || [])[1];
   const v = useRef(null), open = useRef(openId), seen = useRef(null), unread = useRef({}), esc = useRef({});
@@ -125,6 +135,8 @@ function Main() {
       if (r.same) return setD(x => x && { ...x, status: r.status });
       v.current = r.v;
       setD(r);
+      try { localStorage.setItem('last', JSON.stringify(r)); } catch (e) {}
+      preload(r);
       if (r.thread && r.thread.ref.id === open.current) setThread(r.thread);
     } catch (e) { console.warn(e); }
   };
@@ -374,7 +386,7 @@ async function fileUrl(id) {
   fileCache.set(id, u);
   return u;
 }
-const forgetFiles = () => { try { caches.delete(FILES); } catch (e) {} };   // on log out: no patient photos left on the phone
+const forgetFiles = () => { try { caches.delete(FILES); localStorage.removeItem('last'); } catch (e) {} };   // on log out: no patient data left on the phone
 const APP_JS = (document.querySelector('script[src*="app.js"]') || {}).src || location.href;
 const kitUrl = k => new URL('kit/' + k + '.jpg', APP_JS).href;   // toolkit + demo pictures (kit/ folder)
 function Att({ f }) {

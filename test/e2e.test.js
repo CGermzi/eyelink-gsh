@@ -122,7 +122,10 @@ assert.strictEqual(ref.facility, 'Groote Schuur Hospital', 'referral path saved'
 assert.strictEqual(ref.vaRight, '6/9', 'VA stored as text, not turned into a date');
 assert.deepStrictEqual(JSON.parse(ref.files).map(f => f.eye), ['R', 'L'], 'eye photos tagged');
 assert(!('oncall' in ok('status').status), 'public status hides on-call name and cell');
+assert(!gas.sheets.Referrals.rows[1][ctx.DATA_COLS], 'Send does not wait for the Sheet thumbnail');
+ctx.tick();
 assert(gas.sheets.Referrals.rows[1][ctx.DATA_COLS].cellImage, 'thumbnail in cell');
+assert(!gas.PropertiesService.getScriptProperties().getProperty('thumbQueue'), 'thumbnail queue emptied');
 assert.strictEqual(rows('Drafts').length, 0, 'draft cleared');
 
 // registrar (on call) sees it on top; auto-reply is in the thread
@@ -390,6 +393,16 @@ const optRef = ok('sync', { token: optTok }).refs.find(r => r.id === refId);
 assert(optRef.lastFrom === 'them' && optRef.unread, 'referrer sees a new reply from GSH ' + JSON.stringify(optRef));
 const reopened = ok('open', { token: optTok, id: refId });
 assert(reopened.myReadAt > 0 && !ok('sync', { token: optTok }).refs.find(r => r.id === refId).unread, 'opening marks it read');
+
+// peek (background preload) does not mark a referral read; cached read times follow every write
+clock.now += 60e3;
+ok('sendMessage', { token: owner, id: refId, text: 'One more' });
+assert(ok('peek', { token: optTok, id: refId }).msgs.length && ok('sync', { token: optTok }).refs.find(r => r.id === refId).unread, 'peek leaves it unread');
+ok('open', { token: optTok, id: refId });
+assert(!ok('sync', { token: optTok }).refs.find(r => r.id === refId).unread, 'open marks it read (cached reads updated)');
+ok('archive', { token: optTok, id: refId, on: true });
+assert(ok('sync', { token: optTok }).refs.find(r => r.id === refId).archived, 'archive shows at once');
+ok('archive', { token: optTok, id: refId, on: false });
 
 // sessions slide: still logged in after 20 days, and the expiry moves forward on use
 clock.now += 20 * 864e5; ctx.cache_().remove('s:' + ctx.sha_(owner));

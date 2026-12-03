@@ -164,6 +164,7 @@ var AUTHED = {
   },
 
   open: function (r, u) { return thread_(r.id, u, true); },
+  peek: function (r, u) { return thread_(r.id, u, false, true); },   // background preload: not marked read, no "viewed" note
 
   search: function (r, u) {
     var q = String(r.q || '').toLowerCase().trim();
@@ -185,6 +186,7 @@ var AUTHED = {
       var row = myRead_(r.id, u.id), at = r.on ? new Date() : '';
       if (row) set_('Reads', row._row, { archivedAt: at });
       else append_('Reads', { referralId: r.id, userId: u.id, readAt: new Date(), archivedAt: at });
+      readsChanged_(u.id, r.id, row ? { archivedAt: at } : { readAt: new Date(), archivedAt: at });
     });
     bump_();
     return { ok: true };
@@ -341,15 +343,9 @@ var AUTHED = {
       files: JSON.stringify(files)
     };
     row._row = append_('Referrals', row);
-    // first 4 photos go into the row as in-cell thumbnails (Drive's own thumbnail; originals stay in the private Drive folder)
-    files.filter(function (f) { return /^image\//.test(f.mime); }).slice(0, 4).forEach(function (f, i) {
-      try {
-        var t = DriveApp.getFileById(f.id).getThumbnail();
-        if (!t) return;
-        var url = 'data:' + t.getContentType() + ';base64,' + Utilities.base64Encode(t.getBytes());
-        sh_('Referrals').getRange(row._row, DATA_COLS + 1 + i)
-          .setValue(SpreadsheetApp.newCellImage().setSourceUrl(url).setAltTextTitle(id + ' image ' + (i + 1)).build());
-      } catch (e) { console.warn('cell image failed', e); }
+    locked_(function () {   // the next tick() puts the photos into the Sheet, so Send doesn't wait for it
+      var p = PropertiesService.getScriptProperties(), q = p.getProperty('thumbQueue');
+      p.setProperty('thumbQueue', (q ? q + ',' : '') + id);
     });
     deleteDraft_(u.id);
     var auto = setting_('auto_reply');
@@ -560,7 +556,7 @@ var AUTHED = {
 
 // ---------- referral helpers ----------
 
-function thread_(id, u, opening) {
+function thread_(id, u, opening, peek) {
   var ref = find_('Referrals', 'id', id);
   if (!ref || !canView_(u, ref)) throw new Error('Referral not found');
   var msgs = msgs_(id), parts = participants_(ref, msgs), st = status_();
@@ -577,7 +573,7 @@ function thread_(id, u, opening) {
   msgs.forEach(function (m) { if (m.senderId === u.id) m.tick = m.ts <= lastRead ? 'read' : m.ts <= lastSeen ? 'delivered' : 'sent'; });
 
   // ticks only count reads by participants/on-call, so non-participant (anonymous) reads are recorded harmlessly
-  markRead_(id, u.id, ref.lastMsgAt || ref.created, mine);
+  if (!peek) markRead_(id, u.id, ref.lastMsgAt || ref.created, mine);
 
   var demo = st.demo && ref.demo === 'yes';   // demo referrals: any doctor can reply and give an outcome
   var canMsg = u.role === 'referrer' ? ref.referrerId === u.id   // staff added to the chat (techs and clerks too) can message
@@ -716,9 +712,21 @@ function mine_(x, uid) {   // involved: referrer, assignee, or has messaged / gi
 }
 
 function myReads_(uid) {
+  var c = cache_(), j = c.get('reads:' + uid);
+  if (j) return JSON.parse(j);
   var out = {};
   read_('Reads').forEach(function (x) { if (x.userId === uid) out[x.referralId] = { readAt: x.readAt, archivedAt: x.archivedAt }; });
+  j = JSON.stringify(out);
+  if (j.length < 90000) c.put('reads:' + uid, j, 21600);   // ponytail: cache limit is 100 KB (~2000 referrals per person); beyond that it reads the tab each sync
   return out;
+}
+function readsChanged_(uid, refId, patch) {   // keep the cached copy in step with every Reads write
+  var c = cache_(), j = c.get('reads:' + uid);
+  if (!j) return;
+  var all = JSON.parse(j), x = all[refId] || {};
+  for (var k in patch) x[k] = patch[k] instanceof Date ? patch[k].getTime() : patch[k];
+  all[refId] = x;
+  c.put('reads:' + uid, JSON.stringify(all), 21600);
 }
 
 function myRead_(refId, uid) { return where_('Reads', 'referralId', refId).filter(function (x) { return x.userId === uid; })[0] || null; }
@@ -727,11 +735,13 @@ function myRead_(refId, uid) { return where_('Reads', 'referralId', refId).filte
 function markRead_(refId, uid, upTo, row) {
   if (row === undefined) row = myRead_(refId, uid);
   if (upTo && row && row.readAt >= upTo) return;
-  if (row) return set_('Reads', row._row, { readAt: new Date() });
+  var now = new Date();
+  readsChanged_(uid, refId, { readAt: now });
+  if (row) return set_('Reads', row._row, { readAt: now });
   locked_(function () {
     var r = myRead_(refId, uid);   // checked again inside the lock so two taps don't add two rows
-    if (r) set_('Reads', r._row, { readAt: new Date() });
-    else append_('Reads', { referralId: refId, userId: uid, readAt: new Date() });
+    if (r) set_('Reads', r._row, { readAt: now });
+    else append_('Reads', { referralId: refId, userId: uid, readAt: now });
   });
 }
 
@@ -789,7 +799,27 @@ function onCallOrConsultant_(u) {
 }
 
 // Time trigger (every 5 min): end-of-day auto off, roster, red escalation.
+// first 4 photos of new referrals go into their Sheet row as in-cell thumbnails (Drive's own thumbnail; originals stay in the private Drive folder)
+function thumbs_() {
+  var p = PropertiesService.getScriptProperties();
+  var ids = locked_(function () { var q = p.getProperty('thumbQueue'); p.deleteProperty('thumbQueue'); return q ? q.split(',') : []; });
+  ids.forEach(function (id) {
+    var ref = find_('Referrals', 'id', id);
+    if (!ref) return;
+    JSON.parse(ref.files || '[]').filter(function (f) { return f.id && /^image\//.test(f.mime); }).slice(0, 4).forEach(function (f, i) {
+      try {
+        var t = DriveApp.getFileById(f.id).getThumbnail();
+        if (!t) return;
+        var url = 'data:' + t.getContentType() + ';base64,' + Utilities.base64Encode(t.getBytes());
+        sh_('Referrals').getRange(ref._row, DATA_COLS + 1 + i)
+          .setValue(SpreadsheetApp.newCellImage().setSourceUrl(url).setAltTextTitle(id + ' image ' + (i + 1)).build());
+      } catch (e) { console.warn('cell image failed', e); }
+    });
+  });
+}
+
 function tick() {
+  thumbs_();
   var p = PropertiesService.getScriptProperties(), now = new Date(), hours = inHours(now, setting_('extra_holidays')), today = ymd(now);
   if (!hours && (p.getProperty('oncallId') || p.getProperty('forcedReason'))) {
     p.deleteProperty('oncallId');

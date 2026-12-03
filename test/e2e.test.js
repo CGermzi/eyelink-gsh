@@ -36,6 +36,7 @@ const rows = n => ctx.read_(n);
 const statusNow = () => ok('sync', { token: owner }).status;
 
 gas.PropertiesService.getScriptProperties().setProperty('OWNER_EMAIL', 'owner@example.com');
+gas.PropertiesService.getScriptProperties().setProperty('wentLive', '1');   // go-live step already done; tested on its own at the end
 ctx.setup();
 gas.sheets.Reads.rows[0] = ['referralId', 'userId', 'readAt'];
 gas.sheets.Log.rows[0] = ['ts', 'action'];
@@ -413,6 +414,18 @@ ok('archive', { token: optTok, id: refId, on: false });
 clock.now += 20 * 864e5; ctx.cache_().remove('s:' + ctx.sha_(owner));
 ok('sync', { token: owner });
 assert(rows('Sessions').find(x => x.tokenHash === ctx.sha_(owner)).expires > clock.now + 24 * 864e5, 'session renewed');
+// one-off go-live: first request after the deploy turns demo off and erases the demo referrals, once only
+{
+  const P = gas.PropertiesService.getScriptProperties(), hdr = () => ctx.cache_().remove('hdr:' + Object.keys(ctx.TABS).map(n => ctx.TABS[n].length).join('.') + ':' + ctx.DEMO_VERSION);
+  ok('setDemo', { token: owner, on: true }); P.deleteProperty('wentLive'); P.deleteProperty('demoSeeded'); ctx.seedDemo_();
+  const real = rows('Referrals').filter(x => x.demo !== 'yes').length;
+  hdr(); const s = ok('sync', { token: owner });
+  assert(!s.status.demo && !s.refs.some(r => r.demo) && !rows('Referrals').some(x => x.demo === 'yes') && !rows('Messages').some(m => /^RDEMO/.test(m.referralId)), 'went live');
+  assert.strictEqual(rows('Referrals').length, real, 'real referrals kept');
+  ok('setDemo', { token: owner, on: true }); hdr(); ok('sync', { token: owner });
+  assert(ok('sync', { token: owner }).status.demo, 'demo can be switched on again afterwards');
+  ok('setDemo', { token: owner, on: false });
+}
 clock.now += 26 * 864e5; ctx.cache_().remove('s:' + ctx.sha_(owner));
 fails('sync', { token: owner }, /AUTH/);   // 26 days unused: logged out
 

@@ -1115,6 +1115,13 @@ function schema_() {
   ensureHeaders_();
   // after a deploy with new demo examples: swap them in once, without anyone pressing Reset
   var p = PropertiesService.getScriptProperties();
+  // one-off go-live (owner asked 2026-12-03): demo mode off, its made-up referrals erased. Runs once; demo can be switched on again later.
+  if (p.getProperty('demo') === 'on' && !p.getProperty('wentLive')) locked_(function () {
+    if (p.getProperty('wentLive')) return;
+    p.deleteProperty('demo'); p.deleteProperty('demoSeeded'); p.setProperty('wentLive', String(Date.now()));
+    log_('demo mode off', null, null, clearDemo_() + ' demo referrals deleted (go-live)');
+    statusChanged_();
+  });
   if (p.getProperty('demo') === 'on' && p.getProperty('demoSeeded') !== DEMO_VERSION) locked_(function () {
     if (p.getProperty('demoSeeded') === DEMO_VERSION) return;   // another request did it while this one waited for the lock
     clearDemo_(); seedDemo_(); p.setProperty('demoSeeded', DEMO_VERSION); bump_();

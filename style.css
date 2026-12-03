@@ -184,3 +184,33 @@ img.att { cursor: zoom-in; } .example { background: none; border: 0; padding: 0;
 
 .example.big { flex-direction: row; gap: 12px; width: 100%; text-align: left; background: #e8f5e9; border: 1px solid var(--green); border-radius: 10px; padding: 8px; margin: 4px 0 8px; }
 .example.big img { width: 120px; height: 90px; flex: none; } .example.big span { display: flex; flex-direction: column; gap: 4px; }
+
+/* referrer home */
+.who { display: flex; flex-direction: column; align-items: flex-end; text-align: right; text-decoration: none; color: var(--ink); min-width: 0; max-width: 55%; line-height: 1.2; }
+.who b, .who small { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .who small { color: var(--muted); }
+.gsh { display: flex; gap: 10px; align-items: flex-start; border-radius: 12px; padding: 10px 12px; font-size: 14px; margin: 4px 0 10px; }
+.gsh.ok { background: #e8f5e9; color: #1b5e20; } .gsh.off { background: #fdecea; color: #8a1c1c; }
+.led { width: 10px; height: 10px; border-radius: 50%; flex: none; margin-top: 5px; background: currentColor; }
+.gsh.ok .led { animation: pulse-led 2s infinite; } @keyframes pulse-led { 50% { opacity: .35; } }
+.list-h { margin: 18px 0 6px; font-size: 16px; } .empty { padding: 24px 0; }
+.back-top { display: inline-block; margin: 4px 0 8px; text-decoration: none; font-weight: 600; }
+
+/* suburb drop-down (one tap picks, like CapeRefer) */
+.combo { position: relative; }
+.drop { position: absolute; z-index: 20; left: 0; right: 0; top: 100%; margin-top: 2px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 6px 18px rgba(0,0,0,.15); max-height: 300px; overflow-y: auto; }
+.drop button { display: flex; flex-direction: column; align-items: flex-start; width: 100%; text-align: left; background: none; border: 0; border-bottom: 1px solid var(--line); padding: 10px 12px; font: inherit; color: var(--ink); cursor: pointer; }
+.drop button:last-child { border-bottom: 0; } .drop button:active, .drop button:hover { background: #eef6fb; }
+.ok-t { color: var(--green); }
+
+/* print a referral */
+.print-btn { font-size: 12px; padding: 0; margin-left: 10px; color: var(--muted); } .print-only { display: none; }
+@media print {
+  header, .composer, .actions, .thead .btn, .thead .back, .print-btn, .reply, .viewer, form.card, .newline { display: none !important; }
+  body, main, .card { background: #fff !important; } .print-only { display: block; font-size: 16px; }
+  .card, .msg, .sys { break-inside: avoid; box-shadow: none; } .thread { min-height: 0; }
+  details > summary { list-style: none; font-weight: 700; } a { color: inherit; text-decoration: none; }
+}
+
+/* appointment date: three wheels (selects spin as wheels on iPhone) */
+.wheels { display: flex; gap: 6px; } .wheels select { flex: 1; min-width: 0; font-size: 16px; }
+.wheels select[aria-label="Month"] { flex: 2; }

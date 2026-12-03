@@ -132,6 +132,7 @@ assert.strictEqual(ok('updateProfile', { token: opt, name: 'Olive', surname: 'Op
   assert.strictEqual(ok('sync', { token: opt }).me.name, 'Olive Optom (Optometrist)', 'empty = first name + surname');
 }
 const refId = ok('submitReferral', { token: opt, data: base }).id;
+assert(ok('sync', { token: reg }).refs.find(x => x.id === refId).mine, "new referral lands in the on-call doctor's My patients");
 let ref = rows('Referrals')[0];
 assert.strictEqual(ref.idNumber, ID, 'ID number keeps leading zeros');
 assert.strictEqual(ref.sex, 'Female');

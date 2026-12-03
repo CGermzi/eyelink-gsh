@@ -346,7 +346,7 @@ var AUTHED = {
     var row = {
       id: id, created: now, updated: now, triage: d.triage, status: 'sent',
       referrerId: u.id, referrer: displayName(u), referrerInstitution: u.institution, referrerPhone: u.phone,
-      oncall: st.oncall ? st.oncall.name : 'Nobody (offline)', participants: u.id,
+      oncall: st.oncall ? st.oncall.name : 'Nobody (offline)', participants: u.id + (st.oncall ? ',' + st.oncall.id : ''),   // the on-call doctor is in it from the start: My patients + notifications
       patientName: clean_(d.patientName), patientSurname: clean_(d.patientSurname), idNumber: String(d.idNumber || '').replace(/\s/g, ''),
       dob: dob, sex: d.sex, age: ageOn(dob, now).text,
       noIdReason: clean_(d.idNumber ? '' : d.noIdReason), foreigner: d.idNumber ? '' : d.foreigner, docNumber: clean_(d.docNumber),
@@ -882,7 +882,8 @@ function inHours(d, extraHolidays) {
 
 function push_(userIds, title, body, refId, urgent) {
   var sa = prop_('FCM_SERVICE_ACCOUNT');
-  if (!sa || !userIds.length) return [];
+  if (!sa) { noteOnce_('push skipped', 'Script property FCM_SERVICE_ACCOUNT is not set'); return []; }
+  if (!userIds.length) return [];
   try {
     sa = JSON.parse(sa);
     var tokens = [];
@@ -899,9 +900,20 @@ function push_(userIds, title, body, refId, urgent) {
           fcm_options: link ? { link: link } : undefined
         } } })
       };
-    })).map(function (x) { return x.getResponseCode ? x.getResponseCode() : 200; });   // HTTP status per device
+    })).map(function (x) {   // HTTP status per device; failures go to the Log tab (once per 10 min) so they can be diagnosed
+      var code = x.getResponseCode ? x.getResponseCode() : 200;
+      if (code !== 200) noteOnce_('push failed', code + ' ' + String(x.getContentText ? x.getContentText() : '').slice(0, 250));
+      return code;
+    });
     // ponytail: dead tokens are never pruned; at most 5 per user so harmless
-  } catch (e) { console.warn('push failed', e); return [String(e.message || e)]; }
+  } catch (e) { noteOnce_('push failed', String(e.message || e).slice(0, 250)); return [String(e.message || e)]; }
+}
+
+function noteOnce_(action, reason) {   // a Log row at most every 10 min per action
+  var c = cache_();
+  if (c.get('note:' + action)) return;
+  c.put('note:' + action, '1', 600);
+  log_(action, null, null, reason);
 }
 
 function fcmAccess_(sa) {
@@ -912,6 +924,7 @@ function fcmAccess_(sa) {
   var unsigned = b64({ alg: 'RS256', typ: 'JWT' }) + '.' + b64({ iss: sa.client_email, scope: 'https://www.googleapis.com/auth/firebase.messaging', aud: 'https://oauth2.googleapis.com/token', iat: now, exp: now + 3600 });
   var sig = Utilities.base64EncodeWebSafe(Utilities.computeRsaSha256Signature(unsigned, sa.private_key)).replace(/=+$/, '');
   var res = JSON.parse(UrlFetchApp.fetch('https://oauth2.googleapis.com/token', { method: 'post', payload: { grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: unsigned + '.' + sig } }).getContentText());
+  if (!res.access_token) throw new Error('Firebase login failed: ' + (res.error_description || res.error || 'no token'));   // never cache a failure
   c.put('fcm', res.access_token, 3000);
   return res.access_token;
 }

@@ -209,25 +209,26 @@ function Header({ d, hash }) {
   return html`<header>
     <div class="bar">
       <a href="#" class="brand"><img src="icon-192.png" alt="" /> EyeLink <span>GSH</span></a>
-      <a href=${staff ? '#/oncall' : '#'} class=${'pill ' + (st.online ? 'ok' : 'off')}>
-        ${st.online ? 'Receiving' : 'Offline'}${st.online && staff ? ' · ' + st.oncall.name.split(' (')[0] : ''}
-      </a>
+      ${staff ? html`<a href="#/oncall" class=${'pill ' + (st.online ? 'ok' : 'off')}>
+        ${st.online ? 'Receiving · ' + st.oncall.name.split(' (')[0] : 'Offline'}
+      </a>` : html`<a href="#/me" class="who"><b>${short(d.me.name)}</b><small>${d.me.institution}</small></a>`}
       <a href="#/me" class=${'me-btn' + (hash === '#/me' ? ' on' : '')} aria-label="My profile" title="My profile"><${Avatar} u=${d.me} size=${36} /></a>
     </div>
-    <nav>
+    ${staff && html`<nav>
       ${tab('', 'Referrals', d.refs.filter(r => r.unread).length)}
       ${staff && tab('#/oncall', 'On call')}
       ${d.me.role === 'consultant' && tab('#/approvals', 'Approvals', d.pending)}
       ${d.me.role === 'consultant' && tab('#/stats', 'Stats')}
-    </nav>
+    </nav>`}
   </header>`;
 }
 
 // ---------- referral lists ----------
 
 function Item({ r, onSwipe }) {
-  const [dx, setDx] = useState(0), t0 = useRef(null);
-  const link = html`<a class=${'item ' + r.triage + (isEsc(r) ? ' esc' : '') + (r.unread ? ' unread' : '')} href=${'#/r/' + r.id} style=${dx ? { transform: `translateX(${dx}px)`, transition: 'none' } : null}>
+  const [dx, setDx] = useState(0), t0 = useRef(null), swiped = useRef(0);
+  const link = html`<a class=${'item ' + r.triage + (isEsc(r) ? ' esc' : '') + (r.unread ? ' unread' : '')} href=${'#/r/' + r.id}
+    onClick=${e => { if (Date.now() - swiped.current < 700) e.preventDefault(); }} style=${dx ? { transform: `translateX(${dx}px)`, transition: 'none' } : null}>
     <div class="grow">
       <div class="row"><b>${r.patient}</b><small class="muted">${fmt(r.lastMsgAt || r.created)}</small></div>
       <div class="muted ell">${r.sex ? r.sex[0] + ' ' + (r.age || '').replace(/ years.*/, 'y').replace(/ months/, 'mo') + ' · ' : ''}${r.reason}</div>
@@ -237,18 +238,21 @@ function Item({ r, onSwipe }) {
     </div>
   </a>`;
   if (!onSwipe) return link;
-  const start = e => { const p = e.touches[0]; t0.current = { x: p.clientX, y: p.clientY, side: null }; };
+  // the gesture lives in a ref (not render state), so the last finger position is never stale
+  const start = e => { const p = e.touches[0]; t0.current = { x: p.clientX, y: p.clientY, side: null, dx: 0 }; };
   const move = e => {
     const s = t0.current; if (!s) return;
     const x = e.touches[0].clientX - s.x, y = e.touches[0].clientY - s.y;
-    if (s.side === null && Math.hypot(x, y) > 8) s.side = Math.abs(x) > Math.abs(y);   // decide once: sideways swipe or page scroll
-    if (s.side) setDx(Math.min(0, x));
+    if (s.side === null && (Math.abs(x) > 12 || Math.abs(y) > 12)) s.side = Math.abs(x) > Math.abs(y) * 0.8;   // decide once: sideways swipe or page scroll
+    if (s.side) { s.dx = Math.min(0, x); setDx(s.dx); }
   };
   const end = () => {
-    const far = dx < -80; t0.current = null; setDx(0);
-    if (far && confirm(r.archived ? 'Move this chat back to Active?' : 'Archive this chat? It comes back to Active when there is a new message.')) onSwipe(r);
+    const s = t0.current; t0.current = null; setDx(0);
+    if (!s || !s.side) return;
+    swiped.current = Date.now();   // a swipe is never also a tap that opens the chat
+    if (s.dx < -70 && confirm(r.archived ? 'Move this chat back to Active?' : 'Archive this chat? It comes back to Active when there is a new message.')) onSwipe(r);
   };
-  return html`<div class="swipe" data-label=${r.archived ? 'Unarchive' : 'Archive'} onTouchStart=${start} onTouchMove=${move} onTouchEnd=${end}>${link}</div>`;
+  return html`<div class="swipe" data-label=${r.archived ? '← Unarchive' : '← Archive'} onTouchStart=${start} onTouchMove=${move} onTouchEnd=${end} onTouchCancel=${() => { t0.current = null; setDx(0); }}>${link}</div>`;
 }
 
 // Filters survive leaving the list (open a referral, come back) for this session.
@@ -286,13 +290,18 @@ function List({ d, sync }) {
   if (!staff) {
     const draftOk = draft && draft.startedAt && Date.now() - draft.startedAt < 864e5;
     const refs = d.refs.filter(r => r.archived === p.arch).sort(SORTS.triage);
-    return html`<main>
-      ${!d.status.online && html`<div class="alert">${withTel(d.status.message)}</div>`}
+    const n = unread(d.refs.filter(r => !r.archived));
+    return html`<main class="home">
+      <div class=${'gsh ' + (d.status.online ? 'ok' : 'off')}><span class="led"></span>
+        ${d.status.online ? 'GSH Ophthalmology is receiving referrals' : withTel(d.status.message)}</div>
       ${d.status.online || draftOk
         ? html`<a class="btn big" href="#/new">${draft && draft.startedAt ? 'Continue draft referral' : '+ New referral'}</a>`
         : html`<button class="btn big" disabled>Not accepting referrals</button>`}
-      ${seg('arch', [[false, 'Active', unread(d.refs.filter(r => !r.archived))], [true, 'Archived']])}
-      ${refs.length ? refs.map(r => html`<${Item} r=${r} onSwipe=${archive} />`) : html`<p class="muted center">${p.arch ? 'Nothing archived.' : 'No active referrals.'}</p>`}
+      <h3 class="list-h">My referrals${n ? html` <b class="badge">${n}</b>` : ''}</h3>
+      ${seg('arch', [[false, 'Active'], [true, 'Archived']])}
+      ${refs.length ? refs.map(r => html`<${Item} key=${r.id} r=${r} onSwipe=${archive} />`)
+        : html`<p class="muted center empty">${p.arch ? 'Nothing archived.' : 'No referrals yet. Tap "New referral" to send your first one.'}</p>`}
+      <p class="muted center"><small>Swipe a referral left to archive it.</small></p>
     </main>`;
   }
 
@@ -323,7 +332,7 @@ function List({ d, sync }) {
           ${sel('sort', 'Sort', [['triage', 'Triage, then oldest'], ['newest', 'Newest first'], ['oldest', 'Oldest first'], ['activity', 'Last activity']])}
         </div>`}
     <small class="muted">${refs.length} referral${refs.length === 1 ? '' : 's'}${older ? ' (all history)' : p.tab === 'practice' ? ' (open + last 60 days)' : ''}</small>
-    ${refs.length ? refs.map(r => html`<${Item} r=${r} onSwipe=${p.tab === 'mine' ? archive : null} />`)
+    ${refs.length ? refs.map(r => html`<${Item} key=${r.id} r=${r} onSwipe=${p.tab === 'mine' ? archive : null} />`)
       : html`<p class="muted center">${p.tab === 'mine' ? (p.arch ? 'Nothing archived.' : 'No active referrals you are involved in.') : 'No referrals match.'}</p>`}
   </main>`;
 }
@@ -433,6 +442,7 @@ function People({ d, t, act, sync }) {
   </div>`;
 }
 
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 const TICK = { pending: html`<span class="tick" title="Sending">🕓</span>`, sent: html`<span class="tick" title="Sent">✓</span>`,
   delivered: html`<span class="tick" title="Delivered">✓✓</span>`, read: html`<span class="tick read" title="Read">✓✓</span>` };
 const jump = id => { const el = document.getElementById('m-' + id); if (el) { el.scrollIntoView({ block: 'center', behavior: 'smooth' }); el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 1200); } };
@@ -441,6 +451,7 @@ function Thread({ d, id, t, setT, sync }) {
   const [text, setText] = useState(''), [files, setFiles] = useState([]), [busy, setBusy] = useState(''), [panel, setPanel] = useState('');
   const [reply, setReply] = useState(null), [pending, setPending] = useState([]);   // pending: my messages on their way to the server
   const [ment, setMent] = useState([]), [sug, setSug] = useState(null), [kit, setKit] = useState(false);   // @mentions picked, suggestions shown, toolkit open
+  const [ad, setAd] = useState(() => { const n = new Date(); return { d: n.getDate(), m: n.getMonth(), y: n.getFullYear() }; });   // appointment date wheels
   const end = useRef(), box = useRef();
   useEffect(() => { end.current && end.current.scrollIntoView(); }, [t && t.msgs.length, pending.length]);
   useEffect(() => setReply(null), [t && t.ref.id]);
@@ -448,7 +459,7 @@ function Thread({ d, id, t, setT, sync }) {
     const s = d.refs.find(x => x.id === id);
     return html`<main class="thread">
       <div class="thead"><a href="#" class="back">‹</a>${s && html`<i class=${'dot ' + s.triage}></i>
-        <div class="grow"><b>${s.patient}</b><br /><small>${TRIAGE_INFO[s.triage].label} · ${STATUS_LABEL[s.status]} · ${s.id}</small></div>`}</div>
+        <div class="grow"><b>${s.patient}</b><br /><small>${TRIAGE_INFO[s.triage].label} · ${STATUS_LABEL[s.status]}</small></div>`}</div>
       ${s && html`<div class="card"><b>${s.reason}</b><br /><small class="muted">${s.referrer}, ${s.referrerInstitution}</small></div>`}
       <p class="center muted">Loading chat…</p>
     </main>`;
@@ -498,7 +509,24 @@ function Thread({ d, id, t, setT, sync }) {
   const byId = Object.fromEntries(t.msgs.map(m => [m.id, m]));
   const who = m => m.senderId === d.me.id ? 'You' : m.sender;
   const attach = async e => { setBusy('Uploading…'); try { setFiles([...files, ...await uploadAll(e.target.files)]); } catch (err) { alert(err.message); } setBusy(''); e.target.value = ''; };
-  const outcome = e => { e.preventDefault(); const f = Object.fromEntries(new FormData(e.target)); act('Saving…', async () => { const res = await api(panel, { id: r.id, ...f }); setPanel(''); return res; }); };
+  // accept / advise show at once (status + note); the server catches up in the background, and on failure it is undone
+  const outcome = e => {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.target)), action = panel;
+    if (action === 'accept' && !apptOk) return alert(apptLabel);
+    const m = { id: 'tmp' + Date.now().toString(36), senderId: d.me.id, sender: 'You', kind: 'system', files: [], ts: Date.now(), refId: r.id,
+      text: action === 'accept' ? 'ACCEPTED. Appointment: ' + apptLabel + ', ' + f.clinic + '. (saving…)' : 'MANAGEMENT ADVISED:\n' + f.advice + '\n(saving…)' };
+    setPanel(''); setPending(p => [...p, m]);
+    setT(x => x && x.ref.id === r.id ? { ...x, ref: { ...x.ref, status: action === 'accept' ? 'accepted' : 'advised', apptDate: apptDate.getTime(), clinic: f.clinic }, can: { ...x.can, outcome: false } } : x);
+    api(action, { id: r.id, ...f, rid: m.id })
+      .then(res => { fresh(res); setPending(p => p.filter(x => x.id !== m.id)); sync(true); })
+      .catch(er => { setPending(p => p.filter(x => x.id !== m.id)); alert(er.message); api('peek', { id: r.id }).then(fresh).catch(() => {}); });
+  };
+  const apptDate = new Date(ad.y, ad.m, ad.d), today0 = new Date(new Date().toDateString());
+  const apptOk = apptDate.getDate() === ad.d && apptDate >= today0;
+  const apptLabel = apptDate.getDate() !== ad.d ? 'That date does not exist' : apptDate < today0 ? 'That date is in the past'
+    : apptDate.toLocaleDateString('en-ZA', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+  const openPanel = p => { setPanel(panel === p ? '' : p); setTimeout(() => { const el = document.getElementById('outcome'); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' }); }, 60); };
 
   const bubble = m => {
     if (m.kind === 'system' || m.kind === 'staff' || m.kind === 'member') return html`<div id=${'m-' + m.id} class=${'sys' + (m.kind === 'staff' ? ' staff' : '')}>
@@ -516,11 +544,16 @@ function Thread({ d, id, t, setT, sync }) {
     </div>`;
   };
 
+  // print the whole referral (details open, chat included); buttons and the composer are hidden by the print styles
+  const printRef = () => { document.querySelectorAll('main details').forEach(x => { x.open = true; }); setTimeout(() => window.print(), 50); };
+
   return html`<main class="thread">
+    <h2 class="print-only">EyeLink GSH referral · printed ${fmt(Date.now())}</h2>
     <div class="thead">
       <a href="#" class="back">‹</a>
       <i class=${'dot ' + r.triage}></i>
-      <div class="grow"><b>${r.patientName} ${r.patientSurname}</b><br /><small>${TRIAGE_INFO[r.triage].label} · ${STATUS_LABEL[r.status]} · ${r.id}</small></div>
+      <div class="grow"><b>${r.patientName} ${r.patientSurname}</b><br /><small>${TRIAGE_INFO[r.triage].label} · ${STATUS_LABEL[r.status]}</small>
+        <button type="button" class="link print-btn" onClick=${printRef}>Print</button></div>
       ${(() => { const s = d.refs.find(x => x.id === r.id), on = !(s && s.archived);
         return html`<button type="button" class="btn alt sm" title=${on ? 'Hide from your active list until there is a new message' : ''}
           onClick=${async () => { await api('archive', { id: r.id, on }); await sync(true); if (on) go(''); }}>${on ? 'Archive' : 'Unarchive'}</button>`; })()}
@@ -565,16 +598,23 @@ function Thread({ d, id, t, setT, sync }) {
     </div>
 
     ${t.can.outcome && html`<div class="actions">
-      <button class="btn sm" disabled=${!!busy} onClick=${() => setPanel(panel === 'accept' ? '' : 'accept')}>Accept + appointment</button>
-      <button class="btn sm alt" disabled=${!!busy} onClick=${() => setPanel(panel === 'advise' ? '' : 'advise')}>Management advised</button>
+      <button class="btn sm" disabled=${!!busy} onClick=${() => openPanel('accept')}>Accept + appointment</button>
+      <button class="btn sm alt" disabled=${!!busy} onClick=${() => openPanel('advise')}>Management advised</button>
     </div>`}
-    ${panel === 'accept' && html`<form class="card" onSubmit=${outcome}>
-      <label class="f"><span>Appointment date</span><input type="date" name="apptDate" required min=${new Date().toLocaleDateString('en-CA')} /></label>
-      <label class="f"><span>Clinic</span><input name="clinic" required placeholder="e.g. Eye casualty, Retina clinic" /></label>
-      <button class="btn" disabled=${!!busy}>${busy || 'Accept referral'}</button></form>`}
-    ${panel === 'advise' && html`<form class="card" onSubmit=${outcome}>
+    ${panel === 'accept' && html`<form class="card" id="outcome" onSubmit=${outcome}>
+      <div class="f"><span>Appointment date</span>
+        <div class="wheels">
+          <select aria-label="Day" value=${ad.d} onChange=${e => setAd({ ...ad, d: +e.target.value })}>${Array.from({ length: 31 }, (_, i) => html`<option value=${i + 1}>${i + 1}</option>`)}</select>
+          <select aria-label="Month" value=${ad.m} onChange=${e => setAd({ ...ad, m: +e.target.value })}>${MONTHS.map((x, i) => html`<option value=${i}>${x}</option>`)}</select>
+          <select aria-label="Year" value=${ad.y} onChange=${e => setAd({ ...ad, y: +e.target.value })}>${[0, 1].map(k => { const y = new Date().getFullYear() + k; return html`<option value=${y}>${y}</option>`; })}</select>
+        </div>
+        <small class=${apptOk ? 'muted' : 'red-t'}>${apptLabel}</small></div>
+      <input type="hidden" name="apptDate" value=${apptDate.toLocaleDateString('en-CA')} />
+      <label class="f"><span>Clinic</span><input name="clinic" required value="GSH OPD, 7 am Q clinic with this referral printed" /></label>
+      <button class="btn" disabled=${!apptOk}>Accept referral</button></form>`}
+    ${panel === 'advise' && html`<form class="card" id="outcome" onSubmit=${outcome}>
       <label class="f"><span>Management advised</span><textarea name="advice" rows="4" required></textarea></label>
-      <button class="btn" disabled=${!!busy}>${busy || 'Send advice and close'}</button></form>`}
+      <button class="btn">Send advice and close</button></form>`}
 
     ${t.can.message ? html`<form class="composer" onSubmit=${send}>
       ${t.can.intervene && html`<small class="interv-note">Not involved: your message will show as a consultant intervention.</small>`}
@@ -589,7 +629,7 @@ function Thread({ d, id, t, setT, sync }) {
       <div class="row">
         <label class="btn icon" title="Attach photo, video or PDF">📎<input type="file" hidden multiple accept="image/*,video/*,application/pdf" onChange=${attach} /></label>
         ${staff && html`<button type="button" class=${'btn icon' + (kit ? '' : ' alt')} title="Toolkit: eye shield, paper-clip speculum, example photo" onClick=${() => setKit(!kit)}>🧰</button>`}
-        <textarea rows="1" placeholder=${staff ? 'Message (type @ to mention someone)' : 'Message'} ref=${box} value=${text} onInput=${typed}></textarea>
+        <textarea rows="1" placeholder="Message" ref=${box} value=${text} onInput=${typed}></textarea>
         <button class="btn icon" disabled=${busy === 'Uploading…' || (!text.trim() && !files.length)} aria-label="Send">➤</button>
       </div>
       ${busy && html`<small class="muted">${busy}</small>`}
@@ -608,6 +648,7 @@ function NewReferral({ d, sync }) {
   const [data, setData] = useState(null), [startedAt, setStartedAt] = useState(null), [D, setDrain] = useState(null);
   const [err, setErr] = useState(''), [busy, setBusy] = useState(''), [saved, setSaved] = useState(''), [editMe, setEditMe] = useState(false);
   const [errField, setErrField] = useState('');   // the box the error is about: outlined red and scrolled to
+  const [subOpen, setSubOpen] = useState(false);   // suburb drop-down
   const [openTri, setOpenTri] = useState(null), [vaTest, setVaTest] = useState(null);   // openTri null = open the chosen colour
   const sendId = useRef('ref' + Date.now().toString(36));   // same id on every Send tap: a referral is only ever saved once
   const loaded = useRef(false), focusEl = useRef(el => el && el.focus()).current;   // stable ref: focuses once when the box appears
@@ -647,7 +688,8 @@ function NewReferral({ d, sync }) {
   const sexClash = idInfo && !idInfo.error && data.sex && idInfo.sex !== data.sex;
   const dobAge = data.noId && val('dob') && !isNaN(new Date(val('dob') + 'T00:00:00')) ? ageOn(new Date(val('dob') + 'T00:00:00'), new Date()) : null;
   const routes = D && val('suburb') ? [...new Set(D.drainLookup(val('address') + ', ' + val('suburb')).paths.flatMap(p => p.areas.map(D.drainRoute)))] : [];
-  const sugg = D && val('suburb') ? [...new Set(D.drainSuggest(val('suburb')).list.map(a => a.area))].slice(0, 8) : [];
+  const sugg = D && val('suburb') ? D.drainSuggest(val('suburb')).list.filter((a, i, l) => l.findIndex(b => b.area === a.area) === i).slice(0, 8) : [];
+  const pickSuburb = area => { set('suburb')({ target: { value: area } }); setSubOpen(false); if (document.activeElement) document.activeElement.blur(); };
   const attachTo = key => async e => {   // uploads run while the user keeps typing, so merge into the latest data
     const list = [...e.target.files]; e.target.value = '';
     setBusy('Uploading…');
@@ -738,8 +780,14 @@ function NewReferral({ d, sync }) {
       ${F('Patient cell number', 'patientPhone', { type: 'tel', required: true, placeholder: '082 123 4567' })}
       ${F('Home address', 'address', { required: true })}
       <label class=${fc('suburb')} id="f-suburb"><span>Suburb *</span>
-        <input list="suburbs" value=${val('suburb')} onInput=${set('suburb')} required autocomplete="off" placeholder="Start typing to search" />
-        <datalist id="suburbs">${sugg.map(s => html`<option value=${s} />`)}</datalist>
+        <div class="combo">
+          <input value=${val('suburb')} onInput=${e => { set('suburb')(e); setSubOpen(true); }} onFocus=${() => setSubOpen(true)} onBlur=${() => setTimeout(() => setSubOpen(false), 200)}
+            required autocomplete="off" autocorrect="off" placeholder="Start typing to search" />
+          ${subOpen && sugg.length > 0 && !sugg.some(a => a.area.toLowerCase() === val('suburb').trim().toLowerCase()) && html`<div class="drop" role="listbox">
+            ${sugg.map(a => { const route = D.drainRoute(a); return html`<button type="button" role="option" onPointerDown=${e => { e.preventDefault(); pickSuburb(a.area); }} onClick=${() => pickSuburb(a.area)}>
+              <b>${a.area}</b><small class=${/Groote Schuur/.test(route) ? 'ok-t' : 'red-t'}>→ ${route}</small></button>`; })}
+          </div>`}
+        </div>
         ${routes.length ? html`<small class=${routes.every(x => /Groote Schuur/.test(x)) ? '' : 'red-t'}>Referral path (CapeRefer): <b>${routes.join(' or ')}</b>
             ${!routes.some(x => /Groote Schuur/.test(x)) && html`<br />This area does not drain to Groote Schuur. Check before referring here.`}</small>`
           : D && val('suburb').length > 3 && html`<small>Not found in the CapeRefer drainage list. Check the spelling.</small>`}
@@ -1301,6 +1349,7 @@ function Me({ d, sync }) {
   };
   const removePhoto = async () => { setBusy('Removing…'); try { await api('setPhoto', { id: '' }); await sync(true); } catch (x) { alert(x.message); } setBusy(''); };
   return html`<main>
+    <a href="#" class="back-top">‹ Back to referrals</a>
     <div class="card profile">
       <${Avatar} u=${u} size=${96} />
       <div class="grow">

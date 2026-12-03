@@ -214,3 +214,5 @@ img.att { cursor: zoom-in; } .example { background: none; border: 0; padding: 0;
 /* appointment date: three wheels (selects spin as wheels on iPhone) */
 .wheels { display: flex; gap: 6px; } .wheels select { flex: 1; min-width: 0; font-size: 16px; }
 .wheels select[aria-label="Month"] { flex: 2; }
+
+.push-banner { display: flex; gap: 10px; align-items: center; background: #fff8e1; border: 1px solid #ffe08a; border-radius: 12px; padding: 10px 12px; font-size: 14px; margin: 4px 0 10px; }

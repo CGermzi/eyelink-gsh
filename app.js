@@ -41,14 +41,31 @@ const tel = p => p ? html`<a href=${'tel:' + p}>${p}</a>` : '';
 const withTel = s => String(s || '').split(/(0\d{2} \d{3} \d{4})/).map((x, i) => i % 2 ? html`<a href=${'tel:' + x.replace(/ /g, '')}>${x}</a>` : x);
 const isEsc = r => r.triage === 'red' && r.status === 'sent' && !r.firstResponseAt && Date.now() - r.created > RED_MS;
 
+// one shared audio channel, unlocked by the first tap (phones and browsers block sound before any tap)
+let actx;
+const audio = () => actx || (actx = new (window.AudioContext || window.webkitAudioContext)());
+addEventListener('pointerdown', () => { try { audio().resume(); } catch (e) {} }, { once: true, capture: true });
 function buzz(urgent) {
-  try { navigator.vibrate && navigator.vibrate(urgent ? [600, 200, 600, 200, 600] : [250, 100, 250]); } catch (e) {}
-  try {
-    const a = new AudioContext(), o = a.createOscillator(), g = a.createGain();
-    o.frequency.value = urgent ? 880 : 660; o.connect(g); g.connect(a.destination);
-    g.gain.value = 0.15; o.start(); o.stop(a.currentTime + (urgent ? 0.6 : 0.2));
+  try { navigator.vibrate && navigator.vibrate(urgent ? [600, 200, 600, 200, 600] : [300, 120, 300]); } catch (e) {}
+  try {   // two-tone chime, three times for urgent
+    const a = audio(), g = a.createGain(); g.connect(a.destination); g.gain.value = 0.35;
+    (urgent ? [0, 0.5, 1] : [0]).forEach(t0 => [[880, 0], [660, 0.18]].forEach(([f, dt]) => {
+      const o = a.createOscillator(); o.frequency.value = f; o.connect(g); o.start(a.currentTime + t0 + dt); o.stop(a.currentTime + t0 + dt + 0.16);
+    }));
   } catch (e) {}
 }
+// a push that arrives while EyeLink is open: Firebase hands it to the page, so show the system notification ourselves (sound/vibration from the phone)
+async function notifyHere(p) {
+  const n = p.notification || {}, data = p.data || {}, urgent = data.urgent === '1';
+  buzz(urgent);
+  if (data.refId && location.hash === '#/r/' + data.refId && !document.hidden) return;   // already looking at that chat
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    await reg.showNotification(n.title || 'EyeLink GSH', { body: n.body || '', tag: data.refId || 'eyelink', renotify: true, requireInteraction: urgent,
+      icon: 'icon-192.png', vibrate: urgent ? [600, 200, 600, 200, 600] : [300, 100, 300], data: { link: (p.fcmOptions && p.fcmOptions.link) || location.href } });
+  } catch (e) {}
+}
+let onPush = () => {}, pushOn = false;
 
 // Images are shrunk on the phone before upload (1600px JPEG) so the sheet/Drive stay small and uploads are fast on mobile data.
 async function prepFile(file) {
@@ -84,22 +101,35 @@ async function uploadAll(fileList) {
 
 // ---------- push notifications ----------
 
-async function initPush(onMessage) {
-  if (!CONFIG.FIREBASE || !('serviceWorker' in navigator) || Notification.permission !== 'granted') return false;
+async function initPush() {
+  if (!CONFIG.FIREBASE || !('serviceWorker' in navigator) || !('Notification' in window) || Notification.permission !== 'granted') return false;
   const { initializeApp } = await import(FB + 'firebase-app.js');
   const fm = await import(FB + 'firebase-messaging.js');
   const m = fm.getMessaging(initializeApp(CONFIG.FIREBASE));
   const pushToken = await fm.getToken(m, { vapidKey: CONFIG.VAPID_KEY, serviceWorkerRegistration: await navigator.serviceWorker.ready });
   if (pushToken !== localStorage.getItem('pushToken')) { await api('registerPush', { pushToken }); localStorage.setItem('pushToken', pushToken); }
-  fm.onMessage(m, onMessage);
+  if (!pushOn) { pushOn = true; fm.onMessage(m, p => onPush(p)); }   // one listener; onPush is set by the app
   return true;
+}
+
+// banner on the list until this device can get notifications
+function PushBanner() {
+  const [, redraw] = useState(0);
+  if (!CONFIG.FIREBASE) return null;
+  const iosSafari = /iPhone|iPad|iPod/.test(navigator.userAgent) && !navigator.standalone;
+  const perm = 'Notification' in window ? Notification.permission : iosSafari ? 'ios-safari' : 'unsupported';
+  if (perm === 'granted' || perm === 'unsupported') return null;
+  return html`<div class="push-banner">🔔 ${perm === 'default' ? html`<span class="grow">Notifications are off on this device. You won't hear new referrals or messages.</span>
+      <button class="btn sm" onClick=${async () => { await enablePush(); redraw(x => x + 1); }}>Turn on</button>`
+    : perm === 'denied' ? html`<span class="grow">Notifications are blocked for EyeLink on this device. Allow them in the phone's Settings → Notifications (or the browser's site settings).</span>`
+    : html`<span class="grow">To get notifications on iPhone: tap Share → <b>Add to Home Screen</b>, then open EyeLink from that icon and tap Turn on here.</span>`}</div>`;
 }
 
 async function enablePush() {
   if (!CONFIG.FIREBASE) return alert('Notifications are not set up on the server yet.');
   if (!('Notification' in window)) return alert('On iPhone: tap Share, then "Add to Home Screen", open EyeLink from the home screen and try again.');
   if (await Notification.requestPermission() !== 'granted') return alert('Notifications are blocked. Allow them for this site in your browser settings.');
-  try { await initPush(() => {}); alert('Notifications are on for this device.'); } catch (e) { alert('Could not turn on notifications: ' + e.message); }
+  try { await initPush(); alert('Notifications are on for this device.'); } catch (e) { alert('Could not turn on notifications: ' + e.message); }
 }
 
 // ---------- app ----------
@@ -146,7 +176,8 @@ function Main() {
     const t = setInterval(() => { if (!document.hidden) sync(); }, 10000);
     const vis = () => { if (!document.hidden) sync(); };
     document.addEventListener('visibilitychange', vis);
-    initPush(() => { buzz(true); sync(true); }).catch(e => console.warn('push', e));
+    onPush = p => { notifyHere(p); sync(true); };
+    initPush().catch(e => console.warn('push', e));
     return () => { clearInterval(t); document.removeEventListener('visibilitychange', vis); };
   }, []);
 
@@ -292,6 +323,7 @@ function List({ d, sync }) {
     const refs = d.refs.filter(r => r.archived === p.arch).sort(SORTS.triage);
     const n = unread(d.refs.filter(r => !r.archived));
     return html`<main class="home">
+      <${PushBanner} />
       <div class=${'gsh ' + (d.status.online ? 'ok' : 'off')}><span class="led"></span>
         ${d.status.online ? 'GSH Ophthalmology is receiving referrals' : withTel(d.status.message)}</div>
       ${d.status.online || draftOk
@@ -319,6 +351,7 @@ function List({ d, sync }) {
   const waiting = d.refs.filter(r => STATUS_FILTERS.unreplied(r)).length;
 
   return html`<main>
+    <${PushBanner} />
     ${seg('tab', [['mine', 'My patients', unread(d.refs.filter(r => r.mine && !r.archived))], ['practice', 'Practice patients', waiting]])}
     <form class="search" onSubmit=${searchOld}>
       <input type="search" placeholder="Search name, ID, folder no., referrer…" value=${p.q} onInput=${e => { upd({ q: e.target.value }); setOlder(null); }} />

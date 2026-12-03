@@ -452,6 +452,12 @@ var AUTHED = {
     };
   },
 
+  // profile page check: is push set up on the server, and does it reach this person's phones?
+  testPush: function (r, u) {
+    var res = push_([u.id], 'EyeLink test', 'Notifications work on this device.', '');
+    return { configured: !!prop_('FCM_SERVICE_ACCOUNT'), devices: JSON.parse(u.pushTokens || '[]').length, ok: res.filter(function (x) { return x === 200; }).length, results: res };
+  },
+
   goOnCall: function (r, u) {
     if (RECEIVERS.indexOf(u.role) < 0) throw new Error('Your role cannot go on call');
     var st = status_();
@@ -876,14 +882,14 @@ function inHours(d, extraHolidays) {
 
 function push_(userIds, title, body, refId, urgent) {
   var sa = prop_('FCM_SERVICE_ACCOUNT');
-  if (!sa || !userIds.length) return;
+  if (!sa || !userIds.length) return [];
   try {
     sa = JSON.parse(sa);
     var tokens = [];
     userIds.forEach(function (id) { var u = user_(id); if (u) tokens = tokens.concat(JSON.parse(u.pushTokens || '[]')); });
-    if (!tokens.length) return;
+    if (!tokens.length) return [];
     var base = setting_('app_url') || '', access = fcmAccess_(sa), link = base + (refId ? '#/r/' + refId : '');
-    UrlFetchApp.fetchAll(tokens.map(function (t) {
+    return UrlFetchApp.fetchAll(tokens.map(function (t) {
       return {
         url: 'https://fcm.googleapis.com/v1/projects/' + sa.project_id + '/messages:send', method: 'post', contentType: 'application/json',
         headers: { Authorization: 'Bearer ' + access }, muteHttpExceptions: true,
@@ -893,9 +899,9 @@ function push_(userIds, title, body, refId, urgent) {
           fcm_options: link ? { link: link } : undefined
         } } })
       };
-    }));
+    })).map(function (x) { return x.getResponseCode ? x.getResponseCode() : 200; });   // HTTP status per device
     // ponytail: dead tokens are never pruned; at most 5 per user so harmless
-  } catch (e) { console.warn('push failed', e); }
+  } catch (e) { console.warn('push failed', e); return [String(e.message || e)]; }
 }
 
 function fcmAccess_(sa) {

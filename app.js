@@ -1324,6 +1324,15 @@ function Me({ d, sync }) {
       <button class="btn alt sm" onClick=${() => setEdit(true)}>Edit my details</button>
     </div>
     <button class="btn big" onClick=${enablePush}>🔔 Turn on notifications for this phone</button>
+    <button class="btn alt" onClick=${async () => {
+      try {
+        const t = await api('testPush');
+        alert(!t.configured ? 'The server key for notifications (FCM_SERVICE_ACCOUNT) is not set up yet.'
+          : !t.devices ? 'No phone of yours is registered. Tap "Turn on notifications for this phone" first.'
+          : t.ok ? 'Test sent to ' + t.ok + ' of your device(s). It should appear within a few seconds.'
+          : 'Sending failed: ' + t.results.join(', '));
+      } catch (e) { alert(e.message); }
+    }}>Send a test notification</button>
     <p class="muted"><small>iPhone: open this page in Safari, tap Share, then "Add to Home Screen", and turn on notifications from the home-screen app.</small></p>
     <${Support} me=${u} />
     <button class="btn alt" onClick=${logout}>Log out</button>

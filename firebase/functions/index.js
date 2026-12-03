@@ -273,17 +273,25 @@ const AUTHED = {
   async completeSignup(r, ctx) {
     const uid = ctx.uid, email = normEmail(ctx.email);
     if ((await db.doc('users/' + uid).get()).exists) return { ok: true };
+    // first login of someone from the old Sheet-based EyeLink: their profile (and approved role) comes from the Sheet
+    if (r.fromSheet) {
+      const j = await bridge('legacyUser', { email }).catch(() => null);
+      if (!j || !j.user) return { legacy: false };
+      r = { ...j.user, callMe: j.user.callMe || (j.user.name + ' ' + j.user.surname), legacyRole: j.user.role };
+    }
     const phone = normPhone(r.phone), staff = !!r.staffRole, owner = !!email && email === normEmail(env('OWNER_EMAIL'));
     const cfg = (await db.doc('config/invites').get()).data() || {};
     const key = x => String(x || '').toLowerCase().replace(/[^a-z]/g, '');
     const inv = owner || !phone ? null : (cfg.list || []).find(x => !x.usedBy && x.phone === phone && key(x.surname) === key(r.surname)) || null;
-    need(r, ['name', 'surname', 'callMe'].concat(staff || owner || inv ? [] : ['institution', 'profession']));
+    const legacy = ROLES[r.legacyRole] || r.legacyRole === 'referrer' ? r.legacyRole : '';   // approved in the old EyeLink
+    need(r, ['name', 'surname', 'callMe'].concat(staff || owner || inv || (legacy && legacy !== 'referrer') ? [] : ['institution', 'profession']));
     if (!phone) bad('Enter a valid cell number', 'phone');
     if (staff && !inv && !ROLES[r.staffRole]) bad('Pick your role', 'staffRole');
     const u = { id: uid, created: Date.now(), email, name: clean(r.name), surname: clean(r.surname), callMe: clean(r.callMe, 40),
-      role: owner ? 'consultant' : inv ? (ROLES[inv.role] ? inv.role : 'registrar') : staff ? r.staffRole : 'referrer',
-      phone, hpcsa: clean(r.hpcsa), degree: clean(r.degree), about: '', photo: '', approvedBy: inv ? 'Pre-approved list' : '' };
-    u.status = owner || inv || !staff ? 'active' : 'pending';
+      role: owner ? 'consultant' : legacy || (inv ? (ROLES[inv.role] ? inv.role : 'registrar') : staff ? r.staffRole : 'referrer'),
+      phone, hpcsa: clean(r.hpcsa), degree: clean(r.degree), about: clean(r.about, 1000), photo: '',
+      approvedBy: legacy && legacy !== 'referrer' ? 'Moved from the previous EyeLink' : inv ? 'Pre-approved list' : '' };
+    u.status = owner || legacy || inv || !staff ? 'active' : 'pending';
     u.staff = u.role !== 'referrer';
     u.institution = u.staff ? 'GSH Ophthalmology' : clean(r.institution);
     u.profession = u.staff ? '' : clean(r.profession);

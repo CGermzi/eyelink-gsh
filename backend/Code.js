@@ -67,6 +67,13 @@ var PUBLIC = {
       };
     }
     if (r.op === 'mail') { mail_(r.to, r.subject, r.body, r.replyTo ? { replyTo: r.replyTo } : {}); return { ok: true }; }
+    // someone from the old (Sheet) EyeLink logs in to the Firebase one for the first time: bring their profile across
+    if (r.op === 'legacyUser') {
+      var lu = find_('Users', 'email', normEmail_(r.email));
+      if (!lu || lu.status !== 'active') return { user: null };
+      return { user: { name: String(lu.name), surname: String(lu.surname), phone: String(lu.phone), institution: String(lu.institution || ''), profession: String(lu.profession || ''),
+        hpcsa: String(lu.hpcsa || ''), degree: String(lu.degree || ''), callMe: String(lu.callMe || ''), about: String(lu.about || ''), role: String(lu.role) } };
+    }
     if (r.op === 'inviteUsed') {
       var inv = findInvite_(normPhone(r.phone), r.surname);
       if (inv) set_('Invites', inv._row, { usedBy: r.uid });

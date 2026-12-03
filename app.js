@@ -1711,11 +1711,15 @@ function Verify({ user }) {
 
 // the login exists but its EyeLink profile wasn't saved (e.g. signal lost during sign-up)
 function CompleteProfile({ user }) {
-  const [staff, setStaff] = useState(false), [prof, setProf] = useState(''), [msg, setMsg] = useState(''), [busy, setBusy] = useState(false);
-  useEffect(() => {   // finish it straight away if the sign-up form's answers are still on this phone
+  const [staff, setStaff] = useState(false), [prof, setProf] = useState(''), [msg, setMsg] = useState(''), [busy, setBusy] = useState(false), [ask, setAsk] = useState(false);
+  useEffect(() => {
     let p = null; try { p = JSON.parse(localStorage.getItem('pendingProfile')); } catch (e) {}
-    if (p) api('completeSignup', p).then(() => { try { localStorage.removeItem('pendingProfile'); } catch (e) {} }).catch(e => setMsg(e.message));
+    // the sign-up form's answers are still on this phone: finish with those; otherwise someone from the old EyeLink: bring their profile across
+    (p ? api('completeSignup', p).then(() => { try { localStorage.removeItem('pendingProfile'); } catch (e) {} })
+      : api('completeSignup', { fromSheet: true }).then(r => { if (r.legacy === false) setAsk(true); }))
+      .catch(e => { setMsg(e.message); setAsk(true); });
   }, []);
+  if (!ask && !msg) return html`<div class="center muted">Setting up your account…</div>`;
   const save = async e => {
     e.preventDefault(); setBusy(true); setMsg('');
     try { await api('completeSignup', profileOf(Object.fromEntries(new FormData(e.target)), staff)); } catch (x) { setMsg(x.message); }

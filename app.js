@@ -1367,6 +1367,7 @@ function Support({ me, open: start, onClose }) {
 
 // ---------- login / sign up / reset ----------
 
+const SPAM_TIP = ' Not in your inbox? Check Spam and Promotions and search "EyeLink". Tap "Not spam" so future codes arrive normally.';
 function Auth({ onToken }) {
   const [mode, setMode] = useState('login'), [msg, setMsg] = useState(''), [busy, setBusy] = useState(false);
   const [staff, setStaff] = useState(false), [prof, setProf] = useState(''), [resetEmail, setResetEmail] = useState(''), [signEmail, setSignEmail] = useState('');
@@ -1385,7 +1386,7 @@ function Auth({ onToken }) {
   const sendCode = submit(async f => {
     await api('signupCode', { email: f.email });
     setSignEmail(f.email.trim());
-    setMsg('A 6-digit code has been emailed to ' + f.email.trim() + '. Check your spam folder if it does not arrive.');
+    setMsg('A 6-digit code has been emailed to ' + f.email.trim() + '.' + SPAM_TIP);
   });
   // key: a new step's box (e.g. the code) must not reuse the previous step's box and keep its text (the email)
   const field = (label, name, attrs = {}) => html`<label class="f" key=${name}><span>${label}${attrs.required ? ' *' : ''}</span><input name=${name} ...${attrs} /></label>`;
@@ -1435,7 +1436,7 @@ function Auth({ onToken }) {
         <button type="button" class="link" onClick=${() => setMode('login')}>I already have an account</button>
       </form>`
     : html`<form class="card" onSubmit=${submit(async f => {
-          if (!resetEmail) { await api('requestReset', f); setResetEmail(f.email); setMsg('If that matches an account, a 6-digit code has been emailed to it. Lost access to that email? Ask a GSH consultant to phone you a recovery code.'); }
+          if (!resetEmail) { await api('requestReset', f); setResetEmail(f.email); setMsg('If that matches an account, a 6-digit code has been emailed to it.' + SPAM_TIP + ' Lost access to that email? Ask a GSH consultant to phone you a recovery code.'); }
           else done(await api('resetPassword', { ...f, email: resetEmail }));
         })}>
         ${!resetEmail ? field('Email or cell number', 'email', { required: true, autocapitalize: 'off' })

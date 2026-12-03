@@ -74,7 +74,7 @@ var PUBLIC = {
     var code = String(parseInt(Utilities.getUuid().replace(/-/g, '').slice(0, 12), 16) % 1000000).padStart(6, '0');
     c.put('sotp:' + email, sha_(code), 1800);
     c.remove('sotptry:' + email);
-    mail_(email, 'EyeLink GSH sign-up code', 'Your EyeLink GSH sign-up code is ' + code + '\n\nIt expires in 30 minutes. If you did not ask for this, ignore this email.');
+    mail_(email, code + ' is your EyeLink GSH sign-up code', 'Your EyeLink GSH sign-up code is ' + code + '\n\nIt expires in 30 minutes. If you did not ask for this, ignore this email.');
     return { ok: true };
   },
 
@@ -141,7 +141,7 @@ var PUBLIC = {
     c.put(k, String(n + 1), 900);
     if (!find_('Users', 'email', email)) return { ok: true };
     var code = resetCode_(email, 900);
-    mail_(email, 'EyeLink GSH password reset code', 'Your EyeLink GSH reset code is ' + code + '\n\nIt expires in 15 minutes. If you did not ask for this, ignore this email.');
+    mail_(email, code + ' is your EyeLink GSH password reset code', 'Your EyeLink GSH reset code is ' + code + '\n\nIt expires in 15 minutes. If you did not ask for this, ignore this email.');
     return { ok: true };
   },
 

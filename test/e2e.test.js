@@ -59,7 +59,7 @@ for (let i = 0; i < 3; i++) post('support', { name: 'Pat', contact: 'Pat@Example
 let sm = gas.outbox.at(-1);
 assert(sm.to === 'owner@example.com' && /support: Pat/.test(sm.subject) && /Cannot log in 2/.test(sm.body) && sm.opts.replyTo === 'pat@example.com' && sm.opts.name === 'EyeLink GSH', 'support email');
 assert(/Too many/.test(post('support', { name: 'Pat', contact: 'pat@example.com', message: 'again' }).error), 'support rate limit');
-assert(gas.outbox.filter(m => /sign-up code/.test(m.subject)).every(m => m.opts.name === 'EyeLink GSH'), 'app emails show as EyeLink GSH');
+assert(gas.outbox.filter(m => /sign-up code/.test(m.subject)).every(m => m.opts.name === 'EyeLink GSH' && /^\d{6} is your EyeLink GSH sign-up code$/.test(m.subject)), 'app emails show as EyeLink GSH, code in the subject');
 
 // --- accounts ---
 const owner = ok('signup', { name: 'Casper', surname: 'G', email: 'Owner@Example.com', phone: '082 000 0001', password: 'password1' }).token;

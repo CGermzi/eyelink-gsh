@@ -1413,5 +1413,20 @@ function Auth({ onToken }) {
   </div>`;
 }
 
+// Home-screen apps keep an open page for days. Whenever the app comes back into view (and every 5 min),
+// compare our ?v= with the live index.html and reload if a newer release is out — unless something is half-typed.
+const myVer = new URL(import.meta.url).searchParams.get('v');
+const checkUpdate = async () => {
+  if (document.hidden || !myVer) return;
+  try {
+    const m = (await (await fetch('index.html', { cache: 'no-cache' })).text()).match(/app\.js\?v=(\d+)/);
+    const typing = location.hash === '#/new' || [...document.querySelectorAll('textarea,input')]
+      .some(x => !['search', 'checkbox', 'radio', 'hidden'].includes(x.type) && x.value.trim());
+    if (m && m[1] !== myVer && !typing) location.reload();
+  } catch (e) {}
+};
+document.addEventListener('visibilitychange', checkUpdate);
+setInterval(checkUpdate, 5 * 60e3);
+
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 render(html`<${App} />`, document.getElementById('app'));

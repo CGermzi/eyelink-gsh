@@ -54,17 +54,6 @@ function buzz(urgent) {
     }));
   } catch (e) {}
 }
-// a push that arrives while EyeLink is open: Firebase hands it to the page, so show the system notification ourselves (sound/vibration from the phone)
-async function notifyHere(p) {
-  const n = p.notification || {}, data = p.data || {}, urgent = data.urgent === '1';
-  buzz(urgent);
-  if (data.refId && location.hash === '#/r/' + data.refId && !document.hidden) return;   // already looking at that chat
-  try {
-    const reg = await navigator.serviceWorker.ready;
-    await reg.showNotification(n.title || 'EyeLink GSH', { body: n.body || '', tag: data.refId || 'eyelink', renotify: true, requireInteraction: urgent,
-      icon: 'icon-192.png', vibrate: urgent ? [600, 200, 600, 200, 600] : [300, 100, 300], data: { link: (p.fcmOptions && p.fcmOptions.link) || location.href } });
-  } catch (e) {}
-}
 let onPush = () => {}, pushOn = false;
 
 // Images are shrunk on the phone before upload (1600px JPEG) so the sheet/Drive stay small and uploads are fast on mobile data.
@@ -101,15 +90,24 @@ async function uploadAll(fileList) {
 
 // ---------- push notifications ----------
 
+const device = () => { const a = navigator.userAgent;
+  return (/iPhone|iPad|iPod/.test(a) ? 'iPhone' : /Android/.test(a) ? 'Android' : /Windows/.test(a) ? 'Windows' : /Mac/.test(a) ? 'Mac' : 'other')
+    + (navigator.standalone || matchMedia('(display-mode: standalone)').matches ? ' app' : ' browser'); };
+// get this device's Firebase token and tell the server (every start: the server ignores a token it already has).
+// The service worker shows the notifications; it tells an open app to chime and refresh.
 async function initPush() {
   if (!CONFIG.FIREBASE || !('serviceWorker' in navigator) || !('Notification' in window) || Notification.permission !== 'granted') return false;
-  const { initializeApp } = await import(FB + 'firebase-app.js');
-  const fm = await import(FB + 'firebase-messaging.js');
-  const m = fm.getMessaging(initializeApp(CONFIG.FIREBASE));
-  const pushToken = await fm.getToken(m, { vapidKey: CONFIG.VAPID_KEY, serviceWorkerRegistration: await navigator.serviceWorker.ready });
-  if (pushToken !== localStorage.getItem('pushToken')) { await api('registerPush', { pushToken }); localStorage.setItem('pushToken', pushToken); }
-  if (!pushOn) { pushOn = true; fm.onMessage(m, p => onPush(p)); }   // one listener; onPush is set by the app
-  return true;
+  if (!pushOn) { pushOn = true; navigator.serviceWorker.addEventListener('message', e => { if (e.data && e.data.type === 'push') onPush(e.data); }); }
+  try {
+    const { initializeApp } = await import(FB + 'firebase-app.js');
+    const fm = await import(FB + 'firebase-messaging.js');
+    const pushToken = await fm.getToken(fm.getMessaging(initializeApp(CONFIG.FIREBASE)), { vapidKey: CONFIG.VAPID_KEY, serviceWorkerRegistration: await navigator.serviceWorker.ready });
+    await api('registerPush', { pushToken, device: device() });
+    return true;
+  } catch (e) {   // the reason reaches the Log tab, so a phone that never registers can be diagnosed
+    api('pushError', { error: String(e && (e.message || e)), device: device() }).catch(() => {});
+    throw e;
+  }
 }
 
 // banner on the list until this device can get notifications
@@ -162,7 +160,7 @@ function Main() {
   const sync = async force => {
     try {
       const r = await api('sync', { v: force ? null : v.current, openId: open.current });
-      if (r.same) return setD(x => x && { ...x, status: r.status });
+      if (r.same) { setD(x => x && { ...x, status: r.status }); if (r.ticks) setThread(x => retick(x, r.ticks)); return; }
       v.current = r.v;
       setD(r);
       try { localStorage.setItem('last', JSON.stringify(r)); } catch (e) {}
@@ -176,7 +174,7 @@ function Main() {
     const t = setInterval(() => { if (!document.hidden) sync(); }, 10000);
     const vis = () => { if (!document.hidden) sync(); };
     document.addEventListener('visibilitychange', vis);
-    onPush = p => { notifyHere(p); sync(true); };
+    onPush = p => { if (!document.hidden) buzz(p.urgent); sync(true); };
     initPush().catch(e => console.warn('push', e));
     return () => { clearInterval(t); document.removeEventListener('visibilitychange', vis); };
   }, []);
@@ -242,7 +240,7 @@ function Header({ d, hash }) {
       <a href="#" class="brand"><img src="icon-192.png" alt="" /> EyeLink <span>GSH</span></a>
       ${staff ? html`<a href="#/oncall" class=${'pill ' + (st.online ? 'ok' : 'off')}>
         ${st.online ? 'Receiving · ' + st.oncall.name.split(' (')[0] : 'Offline'}
-      </a>` : html`<a href="#/me" class="who"><b>${short(d.me.name)}</b><small>${d.me.institution}</small></a>`}
+      </a>` : html`<a href="#/me" class="whoami"><b>${short(d.me.name)}</b><small>${d.me.institution}</small></a>`}
       <a href="#/me" class=${'me-btn' + (hash === '#/me' ? ' on' : '')} aria-label="My profile" title="My profile"><${Avatar} u=${d.me} size=${36} /></a>
     </div>
     ${staff && html`<nav>
@@ -475,6 +473,18 @@ function People({ d, t, act, sync }) {
   </div>`;
 }
 
+// new ticks for my messages in the open chat, from a refresh where nothing else changed
+const retick = (t, k) => {
+  if (!t || t.ref.id !== k.id) return t;
+  let changed = false;
+  const msgs = t.msgs.map(m => {
+    if (!m.tick) return m;   // only my own messages carry a tick
+    const n = m.ts <= k.lastRead ? 'read' : m.ts <= k.lastSeen ? 'delivered' : 'sent';
+    if (n === m.tick) return m;
+    changed = true; return { ...m, tick: n };
+  });
+  return changed ? { ...t, msgs } : t;
+};
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 const TICK = { pending: html`<span class="tick" title="Sending">🕓</span>`, sent: html`<span class="tick" title="Sent">✓</span>`,
   delivered: html`<span class="tick" title="Delivered">✓✓</span>`, read: html`<span class="tick read" title="Read">✓✓</span>` };
@@ -485,7 +495,7 @@ function Thread({ d, id, t, setT, sync }) {
   const [reply, setReply] = useState(null), [pending, setPending] = useState([]);   // pending: my messages on their way to the server
   const [ment, setMent] = useState([]), [sug, setSug] = useState(null), [kit, setKit] = useState(false);   // @mentions picked, suggestions shown, toolkit open
   const [ad, setAd] = useState(() => { const n = new Date(); return { d: n.getDate(), m: n.getMonth(), y: n.getFullYear() }; });   // appointment date wheels
-  const end = useRef(), box = useRef();
+  const end = useRef(), box = useRef(), sw = useRef(null);   // sw: a swipe-to-reply in progress
   useEffect(() => { end.current && end.current.scrollIntoView(); }, [t && t.msgs.length, pending.length]);
   useEffect(() => setReply(null), [t && t.ref.id]);
   if (!t) {   // first open this visit: what the list already knows, straight away
@@ -498,7 +508,8 @@ function Thread({ d, id, t, setT, sync }) {
     </main>`;
   }
   const r = t.ref, staff = d.me.role !== 'referrer';
-  const fresh = res => setT(x => !x || x.ref.id === res.ref.id ? res : x);   // ignore answers for a chat you've left
+  // ignore answers for a chat you've left; a lite answer (after sending) has no patient history, so keep the one we have
+  const fresh = res => setT(x => !x || x.ref.id === res.ref.id ? (res.history === undefined && x ? { ...res, history: x.history } : res) : x);
   const act = async (label, fn) => { if (busy) return; setBusy(label); try { fresh(await fn()); } catch (e) { alert(e.message); } setBusy(''); };
 
   // messages show at once with a clock; the server's answer replaces them (same request id, so a retry never doubles up)
@@ -538,6 +549,23 @@ function Thread({ d, id, t, setT, sync }) {
     if (!names.length || !txt.includes('@')) return txt;
     return txt.split(new RegExp('(@(?:' + names.map(esc).join('|') + '))')).map((part, i) => i % 2 ? html`<b class="mention">${part}</b>` : part);
   };
+  // swipe a message right to reply to it (handled once for the whole list; moves the bubble directly, no re-render per pixel)
+  const replyTo = el => {
+    const id = el && el.id.slice(2), m = id && !id.startsWith('tmp') && t.can.message && byId[id];
+    if (m) { setReply(m); setTimeout(() => box.current && box.current.focus(), 0); }
+  };
+  const swStart = e => { const el = e.target.closest('.msg'), p = e.touches[0]; sw.current = el && { el, x: p.clientX, y: p.clientY, side: null, dx: 0 }; };
+  const swMove = e => {
+    const s = sw.current; if (!s) return;
+    const x = e.touches[0].clientX - s.x, y = e.touches[0].clientY - s.y;
+    if (s.side === null && (Math.abs(x) > 12 || Math.abs(y) > 12)) s.side = x > 0 && Math.abs(x) > Math.abs(y);
+    if (s.side) { s.dx = Math.min(80, Math.max(0, x)); s.el.classList.add('swiping'); s.el.style.transform = 'translateX(' + s.dx + 'px)'; }
+  };
+  const swEnd = () => {
+    const s = sw.current; sw.current = null; if (!s) return;
+    s.el.classList.remove('swiping'); s.el.style.transform = '';
+    if (s.side && s.dx > 55) { try { navigator.vibrate && navigator.vibrate(15); } catch (e) {} replyTo(s.el); }
+  };
   const retry = m => { setPending(p => p.map(x => x.id === m.id ? { ...x, tick: 'pending' } : x)); post(m); };
   const byId = Object.fromEntries(t.msgs.map(m => [m.id, m]));
   const who = m => m.senderId === d.me.id ? 'You' : m.sender;
@@ -571,7 +599,6 @@ function Thread({ d, id, t, setT, sync }) {
       ${m.text && html`<div class="pre">${hl(m.text)}</div>`}
       ${m.files.map(f => html`<${Att} f=${f} />`)}
       <small class="time">
-        ${t.can.message && !tmp && html`<button type="button" class="link reply" onClick=${() => { setReply(m); box.current && box.current.focus(); }}>↩ Reply</button>`}
         ${fmt(m.ts)} ${m.tick && TICK[m.tick]}</small>
       ${m.tick === 'failed' && html`<button type="button" class="link red-t" onClick=${() => retry(m)} title=${m.err}>⚠ Not sent. Tap to try again</button>`}
     </div>`;
@@ -621,7 +648,7 @@ function Thread({ d, id, t, setT, sync }) {
       <div class="atts">${r.files.map(f => html`<div class="thumb">${f.eye && html`<small><b>${f.eye === 'R' ? 'Right eye' : 'Left eye'}</b></small>`}<${Att} f=${f} /></div>`)}</div>
     </details>
 
-    <div class="msgs">
+    <div class="msgs" onTouchStart=${swStart} onTouchMove=${swMove} onTouchEnd=${swEnd} onDblClick=${e => replyTo(e.target.closest('.msg'))}>
       ${[...t.msgs, ...pending.filter(m => m.refId === r.id)].map((m, i, all) => {
         const isNew = x => !!t.myReadAt && x.ts > t.myReadAt && x.senderId !== d.me.id && x.kind !== 'staff';
         const firstNew = isNew(m) && !all.slice(0, i).some(isNew);   // "New messages" line above the first one since I last looked

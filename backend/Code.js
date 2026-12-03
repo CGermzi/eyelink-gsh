@@ -165,7 +165,11 @@ var AUTHED = {
     var c = cache_(), v = c.get('v');
     if (!v) { v = String(Date.now()); c.put('v', v, 21600); }
     var st = status_();
-    if (r.v === v) return { same: true, v: v, status: st };
+    if (r.v === v) {   // nothing new, but an open chat still gets fresh ticks (the other side may have read it)
+      var same = { same: true, v: v, status: st }, oref = r.openId && find_('Referrals', 'id', r.openId);
+      if (oref && canView_(u, oref)) { var tk = ticks_(oref, u, access_(oref, u)); same.ticks = { id: oref.id, lastRead: tk.lastRead, lastSeen: tk.lastSeen }; }
+      return same;
+    }
     var refs = read_('Referrals', DATA_COLS), reads = myReads_(u.id), cutoff = Date.now() - 60 * 864e5;
     // ponytail: staff list = open + last 60 days, older via search(); move to per-year sheets if this gets slow
     var mine = refs.filter(function (x) {
@@ -258,13 +262,17 @@ var AUTHED = {
     return { me: pub_(user_(u.id)) };
   },
 
+  // called on every app start: a no-op when this device is already known; a new device is noted in the Log
   registerPush: function (r, u) {
-    var tokens = JSON.parse(u.pushTokens || '[]').filter(function (t) { return t !== r.pushToken; });
-    tokens.push(String(r.pushToken));
+    var t = String(r.pushToken || ''), tokens = JSON.parse(u.pushTokens || '[]');
+    if (!t || tokens.indexOf(t) >= 0) return { ok: true };
+    tokens.push(t);
     set_('Users', u._row, { pushTokens: JSON.stringify(tokens.slice(-5)) });
     cache_().remove('u:' + u.id);
+    log_('push device added', u, null, clean_(r.device, 60));
     return { ok: true };
   },
+  pushError: function (r, u) { noteOnce_('push setup failed', displayName(u) + ' · ' + clean_(r.device, 60) + ': ' + clean_(r.error, 250)); return { ok: true }; },
 
   // ----- files -----
   uploadFile: function (r, u) {
@@ -375,12 +383,14 @@ var AUTHED = {
   },
 
   sendMessage: function (r, u) {
-    var t = thread_(r.id, u, false);
-    if (!t.can.message) throw new Error('You can only message on referrals you are involved in');
+    var ref = find_('Referrals', 'id', r.id);
+    if (!ref || !canView_(u, ref)) throw new Error('Referral not found');
+    var a = access_(ref, u);
+    if (!a.message) throw new Error('You can only message on referrals you are involved in');
     var text = clean_(r.text, 5000), files = attach_(r.fileIds || [], r.id, u);
     if (KIT[r.kit] && u.role !== 'referrer') files.push({ kit: r.kit, name: KIT[r.kit].name, mime: 'image/jpeg' });   // toolkit picture
     if (!text && !files.length) throw new Error('Empty message');
-    var ref = find_('Referrals', 'id', r.id), ps = ids_(t);
+    var ps = a.parts;
     var replyTo = /^M[0-9a-f]{8}$/.test(r.replyTo || '') ? r.replyTo : '';
     // @mentions: referrers can mention people in the chat; staff can mention any GSH staff member, who is then added to the chat
     var ment = (r.mentions || []).slice(0, 10).map(user_).filter(function (x, i, a) {
@@ -388,10 +398,9 @@ var AUTHED = {
     });
     var added = ment.filter(function (x) { return ps.indexOf(x.id) < 0; });
     if (added.length) setMembers_(ref, u, ps.concat(u.id, added.map(function (x) { return x.id; })), {}, displayName(u) + ' added ' + added.map(displayName).join(', ') + ' to the chat.');
-    addMsg_(ref, u, t.can.intervene ? 'intervention' : 'msg', text, files, replyTo, ment.map(function (x) { return x.id; }));
-    markRead_(r.id, u.id);
+    addMsg_(ref, u, a.intervene ? 'intervention' : 'msg', text, files, replyTo, ment.map(function (x) { return x.id; }));
     bump_();
-    return thread_(r.id, u, false);
+    return thread_(r.id, u, false, false, true);   // marks it read; lite: the app keeps the patient history it already has
   },
 
   accept: function (r, u) {
@@ -566,27 +575,42 @@ var AUTHED = {
 
 // ---------- referral helpers ----------
 
-function thread_(id, u, opening, peek) {
+// who may do what on a referral (cheap: no chat or read-receipt reads unless the row predates the participants column)
+function access_(ref, u, msgs) {
+  var st = status_(), parts = participants_(ref, msgs || (ref.participants ? [] : msgs_(ref.id)));
+  var isPart = parts.indexOf(u.id) >= 0, isOncall = !!(st.oncall && st.oncall.id === u.id);
+  return {
+    st: st, parts: parts, isPart: isPart, isOncall: isOncall,
+    message: u.role === 'referrer' ? ref.referrerId === u.id   // staff added to the chat (techs and clerks too) can message
+      : u.role === 'consultant' || isPart || (RECEIVERS.indexOf(u.role) >= 0 && isOncall && ref.status === 'sent'),
+    intervene: u.role === 'consultant' && !isPart,
+    outcome: RECEIVERS.indexOf(u.role) >= 0 && (isPart || isOncall || u.role === 'consultant')
+  };
+}
+
+// ticks on my messages: read = a participant (or the on-call doctor) opened the chat after it; delivered = their app was open after it
+function ticks_(ref, u, a) {
+  var others = a.parts.concat(ref.status === 'sent' && a.st.oncall ? [a.st.oncall.id] : []).filter(function (x) { return x !== u.id; });
+  var lastRead = 0, mine = null;
+  where_('Reads', 'referralId', ref.id).forEach(function (x) { if (others.indexOf(x.userId) >= 0) lastRead = Math.max(lastRead, x.readAt); if (x.userId === u.id) mine = x; });
+  var seen = cache_().getAll(others.map(function (o) { return 'seen:' + o; }));
+  var lastSeen = Math.max.apply(null, [lastRead].concat(Object.keys(seen).map(function (k) { return +seen[k]; })));
+  return { lastRead: lastRead, lastSeen: lastSeen, mine: mine };
+}
+function tickOf_(ts, tk) { return ts <= tk.lastRead ? 'read' : ts <= tk.lastSeen ? 'delivered' : 'sent'; }
+
+function thread_(id, u, opening, peek, lite) {
   var ref = find_('Referrals', 'id', id);
   if (!ref || !canView_(u, ref)) throw new Error('Referral not found');
-  var msgs = msgs_(id), parts = participants_(ref, msgs), st = status_();
-  var isPart = parts.indexOf(u.id) >= 0, isOncall = !!(st.oncall && st.oncall.id === u.id);
+  var msgs = msgs_(id), acc = access_(ref, u, msgs), parts = acc.parts, isPart = acc.isPart, isOncall = acc.isOncall;
   if (opening && !isPart && !(isOncall && ref.status === 'sent')) viewed_(u, ref);
   if (u.role === 'referrer') msgs = msgs.filter(function (m) { return m.kind !== 'staff'; });
-
-  // ticks on my messages: read = a participant (or the on-call doctor) opened the chat after it; delivered = their app synced after it
-  var others = parts.concat(ref.status === 'sent' && st.oncall ? [st.oncall.id] : []).filter(function (x) { return x !== u.id; });
-  var lastRead = 0, reads = where_('Reads', 'referralId', id), mine = null;
-  reads.forEach(function (x) { if (others.indexOf(x.userId) >= 0) lastRead = Math.max(lastRead, x.readAt); if (x.userId === u.id) mine = x; });
-  var seen = cache_().getAll(others.map(function (o) { return 'seen:' + o; }));
-  var lastSeen = Math.max.apply(null, [0].concat(Object.keys(seen).map(function (k) { return +seen[k]; })));
-  msgs.forEach(function (m) { if (m.senderId === u.id) m.tick = m.ts <= lastRead ? 'read' : m.ts <= lastSeen ? 'delivered' : 'sent'; });
+  var tk = ticks_(ref, u, acc), mine = tk.mine;
+  msgs.forEach(function (m) { if (m.senderId === u.id) m.tick = tickOf_(m.ts, tk); });
 
   // ticks only count reads by participants/on-call, so non-participant (anonymous) reads are recorded harmlessly
   if (!peek) markRead_(id, u.id, ref.lastMsgAt || ref.created, mine);
 
-  var canMsg = u.role === 'referrer' ? ref.referrerId === u.id   // staff added to the chat (techs and clerks too) can message
-    : u.role === 'consultant' || isPart || (RECEIVERS.indexOf(u.role) >= 0 && isOncall && ref.status === 'sent');
   var detail = strip_(ref);
   detail.files = JSON.parse(ref.files || '[]');
   if (ref.assigneeId) { var a = user_(ref.assigneeId); detail.assigneePhone = a && a.phone; }
@@ -596,12 +620,8 @@ function thread_(id, u, opening, peek) {
       var x = user_(id), m = x ? null : msgs.filter(function (m) { return m.senderId === id; })[0];   // fallback for a deleted account
       return { id: id, name: x ? displayName(x) : id === ref.referrerId ? ref.referrer : m ? m.sender : 'Unknown', role: x ? x.role : '' };
     }),
-    history: u.role === 'referrer' ? [] : history_(ref),   // the same patient's other referrals: GSH staff only
-    can: {
-      message: canMsg,
-      intervene: u.role === 'consultant' && !isPart,
-      outcome: RECEIVERS.indexOf(u.role) >= 0 && (isPart || isOncall || u.role === 'consultant')
-    }
+    history: u.role === 'referrer' ? [] : lite ? undefined : history_(ref),   // the same patient's other referrals: GSH staff only
+    can: { message: acc.message, intervene: acc.intervene, outcome: acc.outcome }
   };
 }
 
@@ -894,7 +914,7 @@ function push_(userIds, title, body, refId, urgent) {
       return {
         url: 'https://fcm.googleapis.com/v1/projects/' + sa.project_id + '/messages:send', method: 'post', contentType: 'application/json',
         headers: { Authorization: 'Bearer ' + access }, muteHttpExceptions: true,
-        payload: JSON.stringify({ message: { token: t, data: { refId: refId || '', urgent: urgent ? '1' : '' }, webpush: {
+        payload: JSON.stringify({ message: { token: t, data: { refId: refId || '', urgent: urgent ? '1' : '', title: String(title), body: String(body || '').slice(0, 300), link: link }, webpush: {
           headers: { Urgency: 'high' },
           notification: { title: title, body: body || '', tag: refId || 'eyelink', renotify: true, requireInteraction: !!urgent, vibrate: urgent ? [600, 200, 600, 200, 600] : [300, 100, 300], icon: base + 'icon-192.png' },
           fcm_options: link ? { link: link } : undefined

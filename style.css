@@ -98,10 +98,10 @@ dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margi
 .msg { max-width: 82%; padding: 8px 10px; border-radius: 12px; background: var(--card); border: 1px solid var(--line); }
 .msg.me { align-self: flex-end; background: #dff3fb; border-color: #bfe5f3; } .msg.them { align-self: flex-start; }
 .msg.interv { border: 2px solid #6a1b9a; }
-.who { display: block; color: var(--accent); font-weight: 600; } .time { display: block; text-align: right; color: var(--muted); font-size: 11px; }
+.msg .who { display: block; color: var(--accent); font-size: 10.5px; font-weight: 400; line-height: 1.2; margin-bottom: 1px; opacity: .85; } .time { display: block; text-align: right; color: var(--muted); font-size: 11px; }
 .tick { letter-spacing: -3px; margin-left: 4px; } .tick.read { color: #1e88e5; }
 .msg.me .who { color: var(--muted); } .msg.failed { border-color: var(--red); }
-.reply { font-size: 11px; margin-right: 6px; padding: 0; }
+.msg { transition: transform .15s; } .msg.swiping { transition: none; }
 .quote { display: block; width: 100%; text-align: left; border: 0; border-left: 3px solid var(--blue); background: rgba(0,0,0,.05); border-radius: 6px; padding: 4px 8px; margin: 2px 0 4px; font: inherit; font-size: 13px; color: inherit; cursor: pointer; }
 .quote b { display: block; font-size: 12px; color: var(--accent); }
 .replying { display: flex; align-items: center; gap: 8px; border-left: 3px solid var(--blue); background: var(--card); padding: 6px 8px; border-radius: 6px; margin-bottom: 6px; }
@@ -186,8 +186,8 @@ img.att { cursor: zoom-in; } .example { background: none; border: 0; padding: 0;
 .example.big img { width: 120px; height: 90px; flex: none; } .example.big span { display: flex; flex-direction: column; gap: 4px; }
 
 /* referrer home */
-.who { display: flex; flex-direction: column; align-items: flex-end; text-align: right; text-decoration: none; color: var(--ink); min-width: 0; max-width: 55%; line-height: 1.2; }
-.who b, .who small { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .who small { color: var(--muted); }
+.whoami { display: flex; flex-direction: column; align-items: flex-end; text-align: right; text-decoration: none; color: var(--ink); min-width: 0; max-width: 55%; line-height: 1.2; }
+.whoami b, .whoami small { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .whoami small { color: var(--muted); }
 .gsh { display: flex; gap: 10px; align-items: flex-start; border-radius: 12px; padding: 10px 12px; font-size: 14px; margin: 4px 0 10px; }
 .gsh.ok { background: #e8f5e9; color: #1b5e20; } .gsh.off { background: #fdecea; color: #8a1c1c; }
 .led { width: 10px; height: 10px; border-radius: 50%; flex: none; margin-top: 5px; background: currentColor; }

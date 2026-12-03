@@ -338,6 +338,16 @@ assert.strictEqual(rt.msgs.at(-1).replyTo, target, 'reply stored');
 rt = ok('sendMessage', { token: owner, id: refId, text: 'Re: that', replyTo: target, rid: 'abc123' });
 assert.strictEqual(rt.msgs.length, prior.length + 1, 'retry did not save a second copy');
 assert.strictEqual(ok('sendMessage', { token: owner, id: refId, text: 'x', replyTo: '=HACK()' }).msgs.at(-1).replyTo, '', 'bad reply id dropped');
+// ticks: the sender's open chat learns about the read on the next refresh, even though nothing new was posted
+{
+  clock.now += 1000;
+  const sent = ok('sendMessage', { token: optTok, id: refId, text: 'tick test' }).msgs.at(-1);
+  assert.strictEqual(sent.tick, 'sent');
+  const v = ok('sync', { token: optTok }).v;
+  clock.now += 1000; ok('open', { token: owner, id: refId });
+  const s = ok('sync', { token: optTok, v, openId: refId });
+  assert(s.same && s.ticks.id === refId && s.ticks.lastRead >= sent.ts, 'read tick reaches the sender without a new message');
+}
 fails('accept', { token: owner, id: refId, apptDate: '2000-01-01', clinic: 'Retina' }, /in the past/);
 
 // hand over, add people, leave: each one is noted in the chat

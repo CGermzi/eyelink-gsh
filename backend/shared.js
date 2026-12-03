@@ -105,6 +105,8 @@ function normPhone(p) {
   return /^\+\d{10,14}$/.test(p) ? p : '';
 }
 
+// "Dr" for anyone with an HPCSA medical practitioner (MP) number; the name they asked to be called, else their first name
 function displayName(u) {
-  return u.name + ' ' + u.surname + ' (' + (ROLES[u.role] || u.profession || 'Referrer') + ')';
+  var dr = /^\s*MP/i.test(u.hpcsa || '') ? 'Dr ' : '';
+  return dr + (u.callMe || u.name) + ' ' + u.surname + ' (' + (ROLES[u.role] || u.profession || 'Referrer') + ')';
 }

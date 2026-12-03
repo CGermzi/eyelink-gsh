@@ -121,6 +121,15 @@ fails('submitReferral', { token: opt, data: { ...base, referrerConfirmed: false 
 fails('submitReferral', { token: reg, data: base }, /staff cannot send/);
 fails('updateProfile', { token: opt, name: 'Olive', surname: 'Optom', phone: 'x', institution: 'a', profession: 'b' }, /valid cell/);
 assert.strictEqual(ok('updateProfile', { token: opt, name: 'Olive', surname: 'Optom', phone: '083 111 2222', institution: 'Obs Eye Care', profession: 'Optometrist' }).me.institution, 'Obs Eye Care');
+// "Dr" only for an MP number; the preferred name replaces the first name everywhere names are shown
+{
+  const P = { token: opt, name: 'Olive', surname: 'Optom', phone: '083 111 2222', institution: 'Obs Eye Care', profession: 'Optometrist' };
+  assert.strictEqual(ok('updateProfile', { ...P, hpcsa: 'OP 123' }).me.name, 'Olive Optom (Optometrist)', 'OP number: no Dr');
+  const me = ok('updateProfile', { ...P, hpcsa: 'mp0123456', callMe: 'Liv' }).me;
+  assert(me.name === 'Dr Liv Optom (Optometrist)' && me.first === 'Olive' && me.callMe === 'Liv', 'Dr + preferred name');
+  ok('updateProfile', { ...P, hpcsa: 'OP123' });   // back as before for the rest of the tests
+  assert.strictEqual(ok('sync', { token: opt }).me.name, 'Olive Optom (Optometrist)', 'empty preferred name = first name');
+}
 const refId = ok('submitReferral', { token: opt, data: base }).id;
 let ref = rows('Referrals')[0];
 assert.strictEqual(ref.idNumber, ID, 'ID number keeps leading zeros');

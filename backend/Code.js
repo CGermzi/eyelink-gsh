@@ -2,7 +2,7 @@
 // Every request is a POST {action, token, ...} from the web app; see PUBLIC / AUTHED below.
 
 var TABS = {
-  Users: ['id', 'created', 'email', 'salt', 'hash', 'name', 'surname', 'role', 'status', 'phone', 'institution', 'profession', 'hpcsa', 'degree', 'pushTokens', 'approvedBy', 'about', 'photo'],
+  Users: ['id', 'created', 'email', 'salt', 'hash', 'name', 'surname', 'role', 'status', 'phone', 'institution', 'profession', 'hpcsa', 'degree', 'pushTokens', 'approvedBy', 'about', 'photo', 'callMe'],
   Referrals: ['id', 'created', 'updated', 'triage', 'status', 'referrerId', 'referrer', 'referrerInstitution', 'referrerPhone',
     'patientName', 'patientSurname', 'idNumber', 'dob', 'sex', 'age', 'noIdReason', 'foreigner', 'docNumber', 'folderNumber', 'address', 'suburb', 'facility', 'occupation', 'patientPhone',
     'reason', 'vaRight', 'vaRightNote', 'vaLeft', 'vaLeftNote', 'clinicalSummary', 'questions', 'assigneeId', 'assignee', 'acceptedAt', 'apptDate', 'clinic', 'advice', 'firstResponseAt', 'escalatedAt',
@@ -236,7 +236,7 @@ var AUTHED = {
     var phone = normPhone(r.phone), staff = u.role !== 'referrer';
     need_(r, ['name', 'surname'].concat(staff ? [] : ['institution', 'profession']));
     if (!phone) throw new Error('Enter a valid cell number');
-    var patch = { name: clean_(r.name), surname: clean_(r.surname), phone: phone, hpcsa: clean_(r.hpcsa), degree: clean_(r.degree), about: clean_(r.about, 1000) };
+    var patch = { name: clean_(r.name), surname: clean_(r.surname), phone: phone, hpcsa: clean_(r.hpcsa), degree: clean_(r.degree), about: clean_(r.about, 1000), callMe: clean_(r.callMe, 40) };
     if (!staff) { patch.institution = clean_(r.institution); patch.profession = clean_(r.profession); }   // staff institution/role are set by approval
     set_('Users', u._row, patch);
     cache_().remove('u:' + u.id);
@@ -978,7 +978,7 @@ function user_(id) {
 }
 
 function pub_(u) {
-  return { id: u.id, name: displayName(u), first: u.name, surname: u.surname, role: u.role, email: u.email, phone: u.phone, institution: u.institution, profession: u.profession, hpcsa: u.hpcsa, degree: u.degree, about: u.about, photo: u.photo };
+  return { id: u.id, name: displayName(u), first: u.name, surname: u.surname, role: u.role, email: u.email, phone: u.phone, institution: u.institution, profession: u.profession, hpcsa: u.hpcsa, degree: u.degree, about: u.about, photo: u.photo, callMe: u.callMe };
 }
 
 function consultants_() {

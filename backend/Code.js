@@ -51,12 +51,10 @@ var PUBLIC = {
   signupCode: function (r) {
     var email = normEmail_(r.email), c = cache_(), k = 'sotpsent:' + email, n = +(c.get(k) || 0);
     if (!email) throw new Error('Enter a valid email address');
+    // owner's choice (2026-12-03): say so plainly, even though it reveals that the email has an account
+    if (find_('Users', 'email', email)) throw new Error('Can\'t send a code: this email is already registered. Please use "Forgot password?" to get into your account.');
     if (n >= 3) throw new Error('Too many codes sent. Wait 15 minutes.');
     c.put(k, String(n + 1), 900);
-    if (find_('Users', 'email', email)) {
-      MailApp.sendEmail(email, 'EyeLink GSH account', 'You already have an EyeLink GSH account with this email. Log in, or use "Forgot password?".');
-      return { ok: true };
-    }
     var code = String(parseInt(Utilities.getUuid().replace(/-/g, '').slice(0, 12), 16) % 1000000).padStart(6, '0');
     c.put('sotp:' + email, sha_(code), 1800);
     c.remove('sotptry:' + email);

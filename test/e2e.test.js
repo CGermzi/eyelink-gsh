@@ -56,8 +56,10 @@ fails('signup', { name: 'N', surname: 'C', email: 'nocode@example.com', phone: '
 // --- accounts ---
 const owner = ok('signup', { name: 'Casper', surname: 'G', email: 'Owner@Example.com', phone: '082 000 0001', password: 'password1' }).token;
 const opt = ok('signup', { name: 'Olive', surname: 'Optom', email: 'optom@example.com', phone: '0820000002', password: 'password2', institution: 'Spec Savers Obs', profession: 'Optometrist', hpcsa: 'OP123' }).token;
-fails('signup', { name: 'X', surname: 'Y', email: 'optom@example.com', phone: '0820000003', password: 'password2', institution: 'a', profession: 'b' }, /expired/);
-assert(/already have an EyeLink/.test(gas.outbox.at(-1).body), 'existing email is told to log in instead');
+const mails = gas.outbox.length;
+assert(/already registered.*Forgot password/.test(post('signupCode', { email: ' Optom@Example.com ' }).error), 'existing email: no code, told to reset password');
+assert.strictEqual(gas.outbox.length, mails, 'no email sent for an existing account');
+fails('signup', { name: 'X', surname: 'Y', email: 'optom@example.com', phone: '0820000003', password: 'password2', institution: 'a', profession: 'b', code: null }, /expired/);
 assert(ok('signup', { name: 'Reg', surname: 'Istrar', email: 'reg@example.com', phone: '0820000004', password: 'password3', staffRole: 'registrar' }).pending);
 assert(ok('signup', { name: 'Mo', surname: 'Officer', email: 'mo@example.com', phone: '0820000005', password: 'password4', staffRole: 'mo' }).pending);
 assert(ok('login', { email: 'reg@example.com', password: 'password3' }).pending, 'pending cannot log in');

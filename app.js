@@ -1404,7 +1404,7 @@ function Auth({ onToken }) {
         <button class="btn big" disabled=${busy}>${resetEmail ? 'Set new password' : 'Email me a code'}</button>
         <button type="button" class="link" onClick=${() => { setMode('login'); setResetEmail(''); }}>Back to log in</button>
       </form>`}
-    ${msg && html`<div class="alert">${msg}</div>`}
+    ${msg && html`<div class="alert">${msg}${/already registered/.test(msg) && html`<br /><button type="button" class="btn" onClick=${() => { setMode('reset'); setMsg(''); }}>Forgot password?</button>`}</div>`}
   </div>`;
 }
 

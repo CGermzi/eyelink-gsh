@@ -176,7 +176,7 @@ function Main() {
     : hash === '#/me' ? html`<${Me} ...${props} />`
     : hash === '#/stats' ? html`<${Stats} ...${props} />`
     : html`<${List} ...${props} />`;
-  return html`<${Header} d=${d} hash=${hash} />${page}`;
+  return html`<${Header} d=${d} hash=${hash} />${page}<${Viewer} />`;
 }
 
 function Header({ d, hash }) {
@@ -309,6 +309,43 @@ function List({ d, sync }) {
 
 // ---------- one referral: details + chat ----------
 
+// Full-screen photo viewer: swipe or ‹ › between photos, ＋ to zoom, ✕ / swipe down / phone back button to close.
+// It sits on top of the app (no new tab), so the home-screen app never gets stuck on a photo.
+let openViewer = () => {};
+function Viewer() {
+  const [v, setV] = useState(null), t0 = useRef(null);   // v: { list: [{src, name}], i, zoom }
+  const step = (x, d) => ({ ...x, i: Math.max(0, Math.min(x.list.length - 1, x.i + d)), zoom: false });
+  useEffect(() => {
+    openViewer = (list, i) => { history.pushState({ photo: 1 }, ''); setV({ list, i: Math.max(0, i), zoom: false }); };
+    const pop = () => setV(null);
+    const key = e => {
+      if (e.key === 'Escape') { if (document.querySelector('.viewer')) history.back(); }
+      else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') setV(x => x && step(x, e.key === 'ArrowRight' ? 1 : -1));
+    };
+    addEventListener('popstate', pop); addEventListener('keydown', key);
+    return () => { removeEventListener('popstate', pop); removeEventListener('keydown', key); };
+  }, []);
+  if (!v) return null;
+  const p = v.list[v.i], close = () => history.back();
+  const start = e => { t0.current = v.zoom || e.touches.length > 1 ? null : { x: e.touches[0].clientX, y: e.touches[0].clientY }; };
+  const end = e => {
+    const s = t0.current; t0.current = null; if (!s) return;
+    const dx = e.changedTouches[0].clientX - s.x, dy = e.changedTouches[0].clientY - s.y;
+    if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) setV(step(v, dx < 0 ? 1 : -1));
+    else if (dy > 90) close();
+  };
+  return html`<div class=${'viewer' + (v.zoom ? ' zoom' : '')} role="dialog" aria-label="Photo viewer" onTouchStart=${start} onTouchEnd=${end}>
+    <div class="vbar">
+      <span>${v.i + 1} / ${v.list.length}</span><span class="grow ell">${p.name}</span>
+      <button type="button" onClick=${() => setV({ ...v, zoom: !v.zoom })} aria-label=${v.zoom ? 'Zoom out' : 'Zoom in'}>${v.zoom ? '－' : '＋'}</button>
+      <button type="button" onClick=${close} aria-label="Close">✕</button>
+    </div>
+    <div class="vimg"><img src=${p.src} alt=${p.name} onClick=${() => setV({ ...v, zoom: !v.zoom })} /></div>
+    ${v.i > 0 && html`<button type="button" class="vnav prev" onClick=${() => setV(step(v, -1))} aria-label="Previous photo">‹</button>`}
+    ${v.i < v.list.length - 1 && html`<button type="button" class="vnav next" onClick=${() => setV(step(v, 1))} aria-label="Next photo">›</button>`}
+  </div>`;
+}
+
 const fileCache = new Map();
 const APP_JS = (document.querySelector('script[src*="app.js"]') || {}).src || location.href;
 const kitUrl = k => new URL('kit/' + k + '.jpg', APP_JS).href;   // toolkit + demo pictures (kit/ folder)
@@ -325,7 +362,10 @@ function Att({ f }) {
   }, [f.id]);
   if (!url) return html`<span class="att muted">Loading ${f.name}…</span>`;
   if (url === 'error') return html`<span class="att muted">Can't open ${f.name}</span>`;
-  if (/^image\//.test(f.mime)) return html`<a href=${url} target="_blank"><img class="att" src=${url} alt=${f.name} /></a>`;
+  if (/^image\//.test(f.mime)) return html`<img class="att" src=${url} alt=${f.name} onClick=${e => {   // every photo on this screen, so you can swipe between them
+    const all = [...document.querySelectorAll('main img.att')];
+    openViewer(all.map(i => ({ src: i.src, name: i.alt })), all.indexOf(e.currentTarget));
+  }} />`;
   if (/^video\//.test(f.mime)) return html`<video class="att" src=${url} controls playsinline></video>`;
   return html`<a class="att" href=${url} target="_blank">📄 ${f.name}</a>`;
 }
@@ -714,7 +754,7 @@ function NewReferral({ d, sync }) {
         ${['R', 'L'].map(e => {
           const key = 'eye' + e, list = data[key] || [];
           return html`<div class=${fc(key, 'slot')} id=${'f-' + key}><div class="row"><b>${eyeName(e)} close-up *</b>
-              <a class="example" href=${kitUrl('photo')} target="_blank"><img src=${kitUrl('photo')} alt="Example of a good eye photo" /><small>Example</small></a></div>${E(key)}
+              <button type="button" class="example" onClick=${() => openViewer([{ src: kitUrl('photo'), name: 'Example of a good eye photo' }], 0)}><img src=${kitUrl('photo')} alt="Example of a good eye photo" /><small>Example</small></button></div>${E(key)}
             <div class="atts">${list.map((f, i) => html`<div class="thumb"><${Att} f=${f} /><button type="button" class="link" onClick=${() => drop(key, i)}>remove</button></div>`)}</div>
             <label class="btn alt sm">📷 ${list.length ? 'Add another' : 'Take or choose photo'}<input type="file" hidden multiple accept="image/*" onChange=${attachTo(key)} /></label>
           </div>`;

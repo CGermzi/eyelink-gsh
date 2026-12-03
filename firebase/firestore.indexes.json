@@ -1,0 +1,11 @@
+{
+  "indexes": [
+    { "collectionGroup": "referrals", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "participants", "arrayConfig": "CONTAINS" }, { "fieldPath": "updated", "order": "DESCENDING" } ] },
+    { "collectionGroup": "referrals", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "referrerId", "order": "ASCENDING" }, { "fieldPath": "updated", "order": "DESCENDING" } ] },
+    { "collectionGroup": "messages", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "vis", "order": "ASCENDING" }, { "fieldPath": "ts", "order": "ASCENDING" } ] }
+  ],
+  "fieldOverrides": []
+}

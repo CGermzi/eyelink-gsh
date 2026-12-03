@@ -4,3 +4,9 @@
 DEPLOY_TODO.md
 .clasp.json
 logo.bmp
+
+firebase/functions/node_modules/
+firebase/functions/.env*
+firebase/.firebase/
+firebase-debug.log
+firestore-debug.log

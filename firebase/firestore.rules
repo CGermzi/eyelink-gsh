@@ -1,0 +1,45 @@
+rules_version = '2';
+// Phones only READ here (live), plus a few writes of their own. Every other change goes through the `api` function.
+// role / active / admin come from custom claims set by the function, so no extra reads are needed.
+service cloud.firestore {
+  match /databases/{db}/documents {
+    function ok() { return request.auth != null && request.auth.token.email_verified == true && request.auth.token.active == true; }
+    function staff() { return ok() && request.auth.token.role != 'referrer'; }
+    function mine(uid) { return ok() && request.auth.uid == uid; }
+
+    // on-call status shown in every app
+    match /config/status { allow read: if ok(); }
+
+    // your own profile (also while waiting for approval); staff see everyone (names, roles, phones)
+    match /users/{uid} { allow read: if (request.auth != null && request.auth.uid == uid) || staff(); }
+
+    match /referrals/{id} {
+      allow read: if staff() || (ok() && resource.data.referrerId == request.auth.uid);
+      // the only direct write: "I have read / received up to now" (your own entry only)
+      allow update: if (staff() || (ok() && resource.data.referrerId == request.auth.uid))
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readBy', 'deliveredBy'])
+        && request.resource.data.readBy.diff(resource.data.readBy).affectedKeys().hasOnly([request.auth.uid])
+        && request.resource.data.deliveredBy.diff(resource.data.deliveredBy).affectedKeys().hasOnly([request.auth.uid]);
+
+      // staff notes (vis == 'staff') are never readable by the referrer
+      match /messages/{m} {
+        allow read: if staff() || (ok() && resource.data.vis == 'all'
+          && get(/databases/$(db)/documents/referrals/$(id)).data.referrerId == request.auth.uid);
+      }
+    }
+
+    // per-user read / archive marks: { refId: { r: readAt, a: archivedAt } }
+    match /reads/{uid} { allow read, write: if mine(uid); }
+
+    // a referral being typed; a new one can only be started while GSH is receiving (then it may be sent within 24 h)
+    match /drafts/{uid} {
+      allow read, delete: if mine(uid);
+      allow create: if mine(uid) && request.resource.data.startedAt is int
+        && math.abs(request.resource.data.startedAt - request.time.toMillis()) < 120000
+        && get(/databases/$(db)/documents/config/status).data.online == true;
+      allow update: if mine(uid) && request.resource.data.startedAt == resource.data.startedAt;
+    }
+
+    match /{document=**} { allow read, write: if false; }
+  }
+}

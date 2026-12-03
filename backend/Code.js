@@ -46,6 +46,44 @@ function doPost(e) {
 }
 
 var PUBLIC = {
+  // Firebase bridge: the Sheet's Settings / Roster / Invites go out; email and the nightly export come in. See firebase/DESIGN.md.
+  // The secret is set once by the first 'init' call (made right after deploying) and can never be replaced from outside.
+  bridge: function (r) {
+    var p = PropertiesService.getScriptProperties(), secret = p.getProperty('BRIDGE_SECRET');
+    if (!secret && r.op === 'init' && String(r.secret || '').length >= 32) return locked_(function () {
+      if (p.getProperty('BRIDGE_SECRET')) throw new Error('Not allowed');
+      p.setProperty('BRIDGE_SECRET', String(r.secret));
+      log_('bridge connected', null, null, 'Firebase');
+      return { ok: true };
+    });
+    if (!secret || r.secret !== secret) throw new Error('Not allowed');
+    if (r.op === 'config') {
+      var s = {};
+      read_('Settings').forEach(function (x) { s[x.key] = String(x.value); });
+      return {
+        settings: s,
+        roster: read_('Roster').map(function (x) { return { date: typeof x.date === 'number' ? ymd(new Date(x.date)) : String(x.date).slice(0, 10), email: String(x.email) }; }),
+        invites: read_('Invites').map(function (x) { return { phone: invitePhone_(x.phone), surname: String(x.surname), role: String(x.role), usedBy: String(x.usedBy || '') }; })
+      };
+    }
+    if (r.op === 'mail') { mail_(r.to, r.subject, r.body, r.replyTo ? { replyTo: r.replyTo } : {}); return { ok: true }; }
+    if (r.op === 'inviteUsed') {
+      var inv = findInvite_(normPhone(r.phone), r.surname);
+      if (inv) set_('Invites', inv._row, { usedBy: r.uid });
+      return { ok: true };
+    }
+    if (r.op === 'export') {
+      var ss = SpreadsheetApp.getActive();
+      Object.keys(r.tabs || {}).forEach(function (name) {
+        var sh = ss.getSheetByName(name) || ss.insertSheet(name), rows = r.tabs[name];
+        sh.clearContents();
+        if (rows.length) sh.getRange(1, 1, rows.length, rows[0].length).setValues(rows.map(function (row) { return row.map(safe_); }));
+      });
+      return { ok: true };
+    }
+    throw new Error('Unknown bridge op');
+  },
+
   status: function () { var s = status_(); return { status: { online: s.online, message: s.message } }; },   // no names/phones before login
 
   // in-app support form: works logged out too. The support address stays on the server.

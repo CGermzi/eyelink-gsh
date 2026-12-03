@@ -1017,7 +1017,7 @@ function OnCall({ d, sync }) {
     ${me.role === 'consultant' && html`<div class="card">
       <h3>Demo mode (temporary)</h3>
       <p><small>While on, <b>any account</b> (staff too) can send referrals at <b>any hour</b>, every staff account is notified, and any doctor can reply. Demo referrals are tagged DEMO and left out of the statistics.</small></p>
-      <button type="button" class=${'btn ' + (st.demo ? 'alt' : '')} disabled=${busy} onClick=${() => act('setDemo', { on: !st.demo })}>${st.demo ? 'Turn demo mode off' : 'Turn demo mode on'}</button>
+      <button type="button" class=${'btn ' + (st.demo ? 'alt' : '')} disabled=${busy} onClick=${() => (!st.demo || confirm('Turn demo mode off and go live? All DEMO referrals and their chats are deleted.')) && act('setDemo', { on: !st.demo })}>${st.demo ? 'Turn demo mode off' : 'Turn demo mode on'}</button>
       ${st.demo && html`<p><small>Worked examples to show people: a RED suspected retinal artery occlusion (accepted, with an @mention) and an ORANGE grinding injury (toolkit pictures, a hand over, still open so you can accept it live).</small></p>
         <button type="button" class="btn alt" disabled=${busy} onClick=${() => confirm('Delete all DEMO referrals and make the two worked examples again?') && act('resetDemo')}>Reset demo examples</button>`}
     </div>`}

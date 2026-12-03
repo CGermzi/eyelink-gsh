@@ -472,9 +472,16 @@ var AUTHED = {
   setDemo: function (r, u) {   // temporary: lets any account send referrals to all staff, at any hour
     consultantOnly_(u);
     var p = PropertiesService.getScriptProperties();
-    if (r.on) p.setProperty('demo', 'on'); else p.deleteProperty('demo');
-    log_(r.on ? 'demo mode on' : 'demo mode off', u, null, '');
+    var n = 0;
+    if (r.on) p.setProperty('demo', 'on');
+    else {   // going live: the made-up examples go too (they come back if demo mode is switched on again)
+      p.deleteProperty('demo');
+      n = locked_(clearDemo_);
+      p.deleteProperty('demoSeeded');
+    }
+    log_(r.on ? 'demo mode on' : 'demo mode off', u, null, r.on ? '' : n + ' demo referrals deleted');
     statusChanged_();
+    bump_();
     return { status: status_() };
   },
 

@@ -383,7 +383,12 @@ assert.strictEqual(rows('Referrals').filter(x => x.demo === 'yes').length, 6, 'r
 ctx.clearDemo_(); gas.PropertiesService.getScriptProperties().deleteProperty('demoSeeded');
 ctx.cache_().remove('hdr:' + Object.keys(ctx.TABS).map(n => ctx.TABS[n].length).join('.') + ':' + ctx.DEMO_VERSION);   // as after a deploy
 assert(ok('sync', { token: reg2 }).refs.filter(r => r.demo && r.mine).length === 6, 'examples seeded on first request and in My patients');
+const realBefore = rows('Referrals').filter(x => x.demo !== 'yes').length;
 ok('setDemo', { token: owner, on: false });
+// going live: every DEMO referral, chat and read mark is gone, real referrals stay, lists refresh at once
+assert(!rows('Referrals').some(x => x.demo === 'yes') && !rows('Messages').some(m => /^RDEMO/.test(m.referralId)) && !rows('Reads').some(m => /^RDEMO/.test(m.referralId)), 'demo data erased');
+assert.strictEqual(rows('Referrals').length, realBefore, 'real referrals kept');
+assert(!ok('sync', { token: reg2 }).refs.some(r => r.demo), 'synced list has no demo referrals');
 
 // New / Replied / Sent: who sent the last message, per viewer
 clock.now += 60e3;

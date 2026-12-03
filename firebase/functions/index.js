@@ -208,7 +208,7 @@ async function members(ref, u, ps, patch, text, notify, title) {
 
 async function outcome(ref, u, patch, text) {
   const now = Date.now();
-  await R(ref.id).update({ ...patch, updated: now, assigneeId: u.id, assignee: displayName(u), ['names.' + u.id]: displayName(u) });
+  await R(ref.id).update({ ...patch, updated: now, assigneeId: u.id, assignee: displayName(u), assigneePhone: u.phone || '', ['names.' + u.id]: displayName(u) });
   ref.assigneeId = u.id;
   await addMsg(ref, u, 'system', text);
 }
@@ -450,7 +450,7 @@ const AUTHED = {
     if (!to || to.status !== 'active' || !RECEIVERS.includes(to.role)) bad('Pick an MO, registrar or consultant', 'toId');
     if (to.id === ref.assigneeId) bad(displayName(to) + ' already has this referral', 'toId');
     const ps = a.parts.filter(x => x !== u.id || x === ref.referrerId).concat(to.id);
-    return members(ref, u, ps, { assigneeId: to.id, assignee: displayName(to) }, displayName(u) + ' handed this referral over to ' + displayName(to) + '.', [to.id], 'Referral handed over to you');
+    return members(ref, u, ps, { assigneeId: to.id, assignee: displayName(to), assigneePhone: to.phone || '' }, displayName(u) + ' handed this referral over to ' + displayName(to) + '.', [to.id], 'Referral handed over to you');
   },
   async addPeople(r, u) {
     const ref = await loadRef(r.id, u), a = access(ref, u, await status()), to = await user(r.toId);
@@ -669,7 +669,17 @@ async function refreshConfig() {
   scache = null;
 }
 
+// the app downloads photos straight from Storage: the bucket must allow the app's websites (set once, again if this list changes)
+const CORS = [{ origin: ['https://cgermzi.github.io', 'http://localhost:8765'], method: ['GET'], maxAgeSeconds: 3600, responseHeader: ['Content-Type', 'Authorization'] }];
+async function ensureCors() {
+  const ref = db.doc('meta/cors'), want = JSON.stringify(CORS), d = await ref.get();
+  if (d.exists && d.get('v') === want) return;
+  await bucket.setCorsConfiguration(CORS);
+  await ref.set({ v: want, at: Date.now() });
+}
+
 exports.tick = onSchedule({ schedule: 'every 5 minutes', timeZone: 'Africa/Johannesburg' }, async () => {
+  await ensureCors().catch(e => noteOnce('storage cors failed', e.message));
   await refreshConfig().catch(e => noteOnce('config refresh failed', e.message));
   const now = Date.now(), today = ymd(now), meta = db.doc('meta/tick'), m = (await meta.get()).data() || {};
   if (inHours(now, await setting('extra_holidays')) && m.rosterDay !== today) {

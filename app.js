@@ -1,4 +1,9 @@
 import { html, render, useState, useEffect, useRef } from 'https://unpkg.com/htm@3.1.1/preact/standalone.module.js';
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
+import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword, sendEmailVerification, sendPasswordResetEmail, signOut } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
+import { initializeFirestore, getFirestore, persistentLocalCache, persistentMultipleTabManager, doc, collection, query, where, orderBy, limit, or, onSnapshot, getDoc, getDocs, setDoc, updateDoc, deleteDoc } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
+import { getStorage, ref as sref, uploadBytes, getBlob } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-storage.js';
+import { getFunctions, httpsCallable } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-functions.js';
 
 // TRIAGE, TRIAGE_INFO, ROLES, RECEIVERS, PROFESSIONS, validSAID, normPhone come from backend/shared.js
 const RED_MS = 15 * 60 * 1000;
@@ -10,19 +15,81 @@ const FB = 'https://www.gstatic.com/firebasejs/10.12.2/';
 const DOING = { submitReferral: 'Sending the referral', sendMessage: 'Sending your message', saveDraft: 'Saving the draft', uploadFile: 'Uploading the file',
   accept: 'Saving the acceptance', advise: 'Saving the advice', login: 'Logging in', signup: 'Creating your account', open: 'Opening the referral' };
 
+// Firebase: logins, the live database (kept on the phone too, so lists open instantly and work with a weak signal),
+// photo storage, and the `api` function for every change. See firebase/DESIGN.md.
+const fbApp = initializeApp(CONFIG.FIREBASE), auth = getAuth(fbApp), storage = getStorage(fbApp);
+const db = (() => { try { return initializeFirestore(fbApp, { ignoreUndefinedProperties: true, localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) }); } catch (e) { return getFirestore(fbApp); } })();
+const call = httpsCallable(getFunctions(fbApp, 'us-central1'), 'api');
+const rid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const randomId = () => Array.from(crypto.getRandomValues(new Uint8Array(15)), b => b.toString(16).padStart(2, '0')).join('');   // 30 hex: file names nobody can guess
+
 async function api(action, data = {}) {
-  const body = JSON.stringify({ action, token: localStorage.getItem('token'), rid: Date.now().toString(36) + Math.random().toString(36).slice(2, 8), ...data });
-  let j;
-  for (let i = 0; !j; i++) {
-    try { j = JSON.parse(await (await fetch(CONFIG.API_URL, { method: 'POST', body })).text()); }
-    catch (e) {   // no signal, or Google sent an error page instead of EyeLink's answer
-      if (i >= 1) throw new Error((DOING[action] || 'Contacting EyeLink') + ' failed: no answer from the EyeLink server (weak signal, or Google is busy). Nothing you typed is lost. Check your connection and try again.');
-      await new Promise(ok => setTimeout(ok, 1500));
-    }
+  try { return (await call({ action, rid: rid(), ...data })).data || {}; }
+  catch (e) {
+    const code = String(e.code || '').replace('functions/', ''), msg = e.message || '';
+    if (code === 'unauthenticated') { signOut(auth); throw new Error('Please log in again.'); }
+    if ((code === 'internal' && msg === 'internal') || code === 'unavailable' || code === 'deadline-exceeded')
+      throw new Error((DOING[action] || 'Contacting EyeLink') + ' failed: no answer from the EyeLink server (weak signal?). Nothing you typed is lost. Check your connection and try again.');
+    throw Object.assign(new Error(msg), { field: e.details && e.details.field });
   }
-  if (j.error === 'AUTH') { forgetFiles(); localStorage.removeItem('token'); location.hash = ''; location.reload(); }
-  if (j.error) throw Object.assign(new Error(j.error), { field: j.field });
-  return j;
+}
+
+// ---------- data on the phone (live) ----------
+const docsMap = s => new Map(s.docs.map(x => [x.id, { id: x.id, ...x.data() }]));
+const pubMe = (u, admin) => ({ id: u.id, name: displayName(u), first: u.name, surname: u.surname, role: u.role, email: u.email, phone: u.phone, institution: u.institution,
+  profession: u.profession, hpcsa: u.hpcsa, degree: u.degree, about: u.about, photo: u.photo, callMe: u.callMe, status: u.status, admin });
+const involved = (x, uid) => x.referrerId === uid || x.assigneeId === uid || (x.participants || []).includes(uid);
+// the list row for one referral, from the referral and my read/archive marks
+function summary(x, rd, uid) {
+  rd = rd || {};
+  return { id: x.id, created: x.created, triage: x.triage, status: x.status, patient: x.patientName + ' ' + x.patientSurname,
+    idNumber: String(x.idNumber || ''), folderNumber: String(x.folderNumber || ''), reason: x.reason, referrer: x.referrer, referrerInstitution: x.referrerInstitution,
+    assignee: x.assignee, assigneeId: x.assigneeId, oncall: x.oncall, firstResponseAt: x.firstResponseAt, lastMsgAt: x.lastMsgAt, lastMsg: x.lastMsg,
+    lastFrom: !x.lastFromId ? '' : x.lastFromId === uid ? 'me' : 'them', sex: x.sex, age: x.age, mine: involved(x, uid),
+    unread: !!x.lastMsgAt && x.lastMsgAt > (rd.r || 0) && x.lastFromId !== uid, archived: !!rd.a && rd.a >= (x.lastMsgAt || x.created) };
+}
+// who may do what (the server checks the same before every change)
+function access(ref, me, st) {
+  const parts = [ref.referrerId, ref.assigneeId, ...(ref.participants || [])].filter((x, i, a) => x && a.indexOf(x) === i);
+  const isPart = parts.includes(me.id), isOncall = !!(st.oncall && st.oncall.id === me.id);
+  return { parts, isPart, isOncall,
+    message: me.role === 'referrer' ? ref.referrerId === me.id : me.role === 'consultant' || isPart || (RECEIVERS.includes(me.role) && isOncall && ref.status === 'sent'),
+    intervene: me.role === 'consultant' && !isPart, outcome: RECEIVERS.includes(me.role) && (isPart || isOncall || me.role === 'consultant') };
+}
+// the open chat: ticks on my messages from the others' read / received times on the referral
+function makeThread(raw, me, st) {
+  const ref = raw.ref, a = access(ref, me, st), rb = ref.readBy || {}, dl = ref.deliveredBy || {};
+  const others = [...a.parts, ref.status === 'sent' && st.oncall ? st.oncall.id : ''].filter(x => x && x !== me.id);
+  const lastRead = Math.max(0, ...others.map(o => rb[o] || 0)), lastSeen = Math.max(lastRead, ...others.map(o => dl[o] || 0));
+  return { ref: { ...ref, files: ref.files || [] }, myReadAt: raw.readAt0, history: me.role === 'referrer' ? [] : raw.hist || [],
+    msgs: raw.msgs.map(m => m.senderId === me.id ? { ...m, tick: m.ts <= lastRead ? 'read' : m.ts <= lastSeen ? 'delivered' : 'sent' } : m),
+    members: a.parts.map(id => ({ id, name: (ref.names || {})[id] || (id === ref.referrerId ? ref.referrer : 'Unknown') })),
+    can: { message: a.message, intervene: a.intervene, outcome: a.outcome } };
+}
+const markRead = (id, uid) => {
+  const now = Date.now();
+  updateDoc(doc(db, 'referrals', id), { ['readBy.' + uid]: now }).catch(() => {});
+  setDoc(doc(db, 'reads', uid), { [id]: { r: now } }, { merge: true }).catch(() => {});
+};
+const setArchived = (id, on) => setDoc(doc(db, 'reads', auth.currentUser.uid), { [id]: { a: on ? Date.now() : 0 } }, { merge: true });
+// drafts live in drafts/{uid}; a new one can only be started while GSH is receiving (the database rules check that)
+const draftGet = async () => { const x = await getDoc(doc(db, 'drafts', auth.currentUser.uid)); return x.exists() ? x.data() : {}; };
+async function draftSave(data) {
+  const ref = doc(db, 'drafts', auth.currentUser.uid), cur = await getDoc(ref);
+  if (cur.exists()) { await updateDoc(ref, { data, updated: Date.now() }); return { startedAt: cur.get('startedAt') }; }
+  const now = Date.now();
+  await setDoc(ref, { data, startedAt: now, updated: now });
+  return { startedAt: now };
+}
+const draftDiscard = () => deleteDoc(doc(db, 'drafts', auth.currentUser.uid));
+async function patientHistory(ref) {   // the same patient = same SA ID, passport/permit number or GSH folder number (staff only)
+  const seen = new Map();
+  await Promise.all(['idNumber', 'docNumber', 'folderNumber'].map(async k => {
+    const v = String(ref[k] || '').trim();
+    if (v.length < 4) return;
+    (await getDocs(query(collection(db, 'referrals'), where(k, '==', v), limit(20)))).docs.forEach(x => { if (x.id !== ref.id) seen.set(x.id, { id: x.id, ...x.data() }); });
+  }));
+  return [...seen.values()].sort((a, b) => b.created - a.created);
 }
 
 function useHash() {
@@ -64,12 +131,11 @@ async function prepFile(file) {
       const c = document.createElement('canvas');
       c.width = Math.round(bmp.width * s); c.height = Math.round(bmp.height * s);
       c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
-      return { name: file.name.replace(/\.\w+$/, '') + '.jpg', mime: 'image/jpeg', data: c.toDataURL('image/jpeg', 0.85).split(',')[1] };
+      return { name: file.name.replace(/\.\w+$/, '') + '.jpg', mime: 'image/jpeg', blob: await new Promise(ok => c.toBlob(ok, 'image/jpeg', 0.85)) };
     } catch (e) { /* e.g. HEIC on desktop Chrome: upload as-is */ }
   }
   if (file.size > 25e6) throw new Error(file.name + ' is larger than 25 MB');
-  const data = await new Promise((ok, bad) => { const r = new FileReader(); r.onload = () => ok(r.result.split(',')[1]); r.onerror = bad; r.readAsDataURL(file); });
-  return { name: file.name, mime: file.type || 'application/octet-stream', data };
+  return { name: file.name, mime: file.type || 'application/octet-stream', blob: file };
 }
 
 // Drainage engine reused from CapeRefer, so fixes made there reach EyeLink without copying the list.
@@ -84,7 +150,11 @@ const drainage = () => drainP || (drainP = fetch(CAPEREFER).then(r => r.text()).
 
 async function uploadAll(fileList) {
   const out = [];
-  for (const f of fileList) out.push((await api('uploadFile', await prepFile(f))).file);
+  for (const f of fileList) {
+    const p = await prepFile(f), id = randomId(), path = 'up/' + auth.currentUser.uid + '/' + id;
+    await uploadBytes(sref(storage, path), p.blob, { contentType: p.mime, customMetadata: { name: p.name } });
+    out.push({ id, path, name: p.name, mime: p.mime });
+  }
   return out;
 }
 
@@ -99,9 +169,8 @@ async function initPush() {
   if (!CONFIG.FIREBASE || !('serviceWorker' in navigator) || !('Notification' in window) || Notification.permission !== 'granted') return false;
   if (!pushOn) { pushOn = true; navigator.serviceWorker.addEventListener('message', e => { if (e.data && e.data.type === 'push') onPush(e.data); }); }
   try {
-    const { initializeApp } = await import(FB + 'firebase-app.js');
     const fm = await import(FB + 'firebase-messaging.js');
-    const pushToken = await fm.getToken(fm.getMessaging(initializeApp(CONFIG.FIREBASE)), { vapidKey: CONFIG.VAPID_KEY, serviceWorkerRegistration: await navigator.serviceWorker.ready });
+    const pushToken = await fm.getToken(fm.getMessaging(fbApp), { vapidKey: CONFIG.VAPID_KEY, serviceWorkerRegistration: await navigator.serviceWorker.ready });
     await api('registerPush', { pushToken, device: device() });
     return true;
   } catch (e) {   // the reason reaches the Log tab, so a phone that never registers can be diagnosed
@@ -133,67 +202,112 @@ async function enablePush() {
 // ---------- app ----------
 
 function App() {
-  const [token, setToken] = useState(localStorage.getItem('token'));
-  if (!token) return html`<${Auth} onToken=${t => { forgetFiles(); localStorage.setItem('token', t); try { navigator.storage.persist(); } catch (e) {} setToken(t); }} />`;
-  return html`<${Main} />`;
+  const [user, setUser] = useState(undefined);   // undefined = still checking, null = logged out
+  useEffect(() => onAuthStateChanged(auth, u => { if (!u) forgetFiles(); else try { navigator.storage.persist(); } catch (e) {} setUser(u || null); }), []);
+  if (user === undefined) return html`<div class="center muted">Loading EyeLink…</div>`;
+  if (!user) return html`<${Auth} />`;
+  if (!user.emailVerified) return html`<${Verify} user=${user} />`;
+  return html`<${Main} user=${user} />`;
 }
 
-const threads = new Map();   // last copy of each referral's chat this visit: shown instantly on open, then refreshed
-let preloading = false;
-async function preload(d) {
-  if (preloading || document.hidden) return;
-  preloading = true;
-  const want = d.refs.filter(r => !r.archived && (r.mine || d.me.role === 'referrer'))
-    .filter(r => { const t = threads.get(r.id); return !t || (t.ref.lastMsgAt || 0) !== (r.lastMsgAt || 0) || t.ref.status !== r.status; })
-    .sort((a, b) => (b.lastMsgAt || b.created) - (a.lastMsgAt || a.created)).slice(0, 8);   // ponytail: newest 8 per sync; raise if lists get long
-  for (const r of want) { try { threads.set(r.id, await api('peek', { id: r.id })); } catch (e) { break; } }
-  preloading = false;
-}
-function Main() {
-  const hash = useHash();
-  const [d, setD] = useState(() => { try { return JSON.parse(localStorage.getItem('last')); } catch (e) { return null; } });   // last list on this phone: shown at once
-  const [thread, setThread] = useState(null);
-  const openId = (hash.match(/^#\/r\/(.+)/) || [])[1];
-  const v = useRef(null), open = useRef(openId), seen = useRef(null), unread = useRef({}), esc = useRef({});
-  open.current = openId;
+function Main({ user }) {
+  const uid = user.uid, hash = useHash(), openId = (hash.match(/^#\/r\/(.+)/) || [])[1];
+  const [me, setMe] = useState(undefined), [admin, setAdmin] = useState(false), [ready, setReady] = useState(false);
+  const [status, setStatus] = useState(null), [reads, setReads] = useState({}), [mine, setMine] = useState(null), [prac, setPrac] = useState(new Map()), [pendingN, setPendingN] = useState(0);
+  const [raw, setRaw] = useState(null);   // the open chat as it arrives from the database
+  const seen = useRef(null), unread = useRef({}), esc = useRef({}), sentDelivered = useRef(new Set());
 
-  const sync = async force => {
-    try {
-      const r = await api('sync', { v: force ? null : v.current, openId: open.current });
-      if (r.same) { setD(x => x && { ...x, status: r.status }); if (r.ticks) setThread(x => retick(x, r.ticks)); return; }
-      v.current = r.v;
-      setD(r);
-      try { localStorage.setItem('last', JSON.stringify(r)); } catch (e) {}
-      preload(r);
-      if (r.thread && r.thread.ref.id === open.current) setThread(r.thread);
-    } catch (e) { console.warn(e); }
-  };
-
+  // my profile (readable even while waiting for approval)
+  useEffect(() => onSnapshot(doc(db, 'users', uid), x => setMe(x.exists() ? { id: uid, ...x.data() } : null), () => setMe(null)), [uid]);
+  // the database rules read my role from the login token: refresh it when it doesn't match the profile yet (new account, just approved)
   useEffect(() => {
-    sync(true);
-    const t = setInterval(() => { if (!document.hidden) sync(); }, 10000);
-    const vis = () => { if (!document.hidden) sync(); };
-    document.addEventListener('visibilitychange', vis);
-    onPush = p => { if (!document.hidden) buzz(p.urgent); sync(true); };
+    if (!me || me.status !== 'active') { setReady(false); return; }
+    let live = true;
+    (async () => {
+      let c = (await user.getIdTokenResult()).claims;
+      if (!c.active || c.role !== me.role) c = (await user.getIdTokenResult(true)).claims;
+      if (live) { setAdmin(!!c.admin); setReady(!!c.active); }
+    })().catch(e => console.warn(e));
+    return () => { live = false; };
+  }, [me && me.status, me && me.role]);
+
+  // live data: on-call status, my read marks, my referrals (+ open and recent ones for staff), accounts waiting for approval
+  useEffect(() => {
+    if (!ready) return;
+    const refs = collection(db, 'referrals'), warn = e => console.warn(e);
+    const subs = [
+      onSnapshot(doc(db, 'config', 'status'), x => setStatus(x.data() || { online: false, oncall: null, message: 'GSH Ophthalmology is not receiving referrals right now.' }), warn),
+      onSnapshot(doc(db, 'reads', uid), x => setReads(x.data() || {}), warn),
+      onSnapshot(me.role === 'referrer' ? query(refs, where('referrerId', '==', uid), orderBy('updated', 'desc'), limit(300))
+        : query(refs, where('participants', 'array-contains', uid), orderBy('updated', 'desc'), limit(300)), x => setMine(docsMap(x)), warn)
+    ];
+    // ponytail: Practice patients = open + last 14 days; older ones through "Search all history"
+    if (me.role !== 'referrer') subs.push(onSnapshot(query(refs, or(where('status', '==', 'sent'), where('updated', '>=', Date.now() - 14 * 864e5))), x => setPrac(docsMap(x)), warn));
+    if (admin) subs.push(onSnapshot(query(collection(db, 'users'), where('status', '==', 'pending')), x => setPendingN(x.size), warn));
+    onPush = p => { if (!document.hidden) buzz(p.urgent); };
     initPush().catch(e => console.warn('push', e));
-    return () => { clearInterval(t); document.removeEventListener('visibilitychange', vis); };
-  }, []);
+    return () => subs.forEach(f => f());
+  }, [ready, admin]);
 
+  // "delivered" ticks for the sender: my phone has received their latest message
   useEffect(() => {
-    setThread(openId && threads.get(openId) || null);
-    if (!openId) return;
-    setD(x => x && { ...x, refs: x.refs.map(r => r.id === openId && r.unread ? { ...r, unread: false } : r) });   // seen: the New icon goes at once
-    api('open', { id: openId }).then(t => { if (open.current === openId) setThread(t); else threads.set(openId, t); })
-      .catch(e => { if (open.current === openId) { alert(e.message); go(''); } });
-  }, [openId]);
-  useEffect(() => { if (thread) threads.set(thread.ref.id, thread); }, [thread]);
+    if (!mine) return;
+    for (const x of mine.values()) {
+      const k = x.id + ':' + x.lastMsgAt;
+      if (x.lastMsgAt && x.lastFromId !== uid && x.lastMsgAt > ((x.deliveredBy || {})[uid] || 0) && !sentDelivered.current.has(k)) {
+        sentDelivered.current.add(k);
+        updateDoc(doc(db, 'referrals', x.id), { ['deliveredBy.' + uid]: Date.now() }).catch(() => {});
+      }
+    }
+  }, [mine]);
+
+  // the open chat: the referral and its messages, live; the patient's earlier referrals once (staff)
+  useEffect(() => {
+    setRaw(null);
+    if (!ready || !openId) return;
+    let ref = null, msgs = null, hist = null, first = true;
+    const readAt0 = (reads[openId] || {}).r || 0, put = () => { if (ref && msgs) setRaw({ id: openId, ref, msgs, hist, readAt0 }); };
+    const u1 = onSnapshot(doc(db, 'referrals', openId), x => {
+      if (!x.exists()) { alert('Referral not found'); go(''); return; }
+      ref = { id: x.id, ...x.data() };
+      if (first) {
+        first = false;
+        if (me.role !== 'referrer') {
+          patientHistory(ref).then(h => { hist = h; put(); }).catch(() => {});
+          const a = access(ref, { id: uid, role: me.role }, status || {});
+          if (!a.isPart && !(a.isOncall && ref.status === 'sent')) api('viewed', { id: openId }).catch(() => {});   // audit trail
+        }
+      }
+      put();
+    }, () => { alert('This referral could not be opened.'); go(''); });
+    const mq = me.role === 'referrer' ? query(collection(db, 'referrals', openId, 'messages'), where('vis', '==', 'all'), orderBy('ts'))
+      : query(collection(db, 'referrals', openId, 'messages'), orderBy('ts'));
+    const u2 = onSnapshot(mq, x => { msgs = x.docs.map(m => ({ id: m.id, ...m.data() })); put(); }, e => console.warn(e));
+    return () => { u1(); u2(); };
+  }, [ready, openId]);
+
+  // reading the open chat marks it read (and again when a new message arrives while you're looking)
+  useEffect(() => {
+    if (!raw || raw.id !== openId || document.hidden) return;
+    if ((raw.ref.lastMsgAt || raw.ref.created) > ((raw.ref.readBy || {})[uid] || 0)) markRead(openId, uid);
+  }, [raw]);
+  useEffect(() => {
+    const f = () => { if (!document.hidden && raw && raw.id === openId) markRead(openId, uid); };
+    document.addEventListener('visibilitychange', f);
+    return () => document.removeEventListener('visibilitychange', f);
+  }, [raw, openId]);
+
+  const d = ready && me && status && mine ? {
+    me: pubMe(me, admin), status, reads, pending: pendingN,
+    refs: [...new Map([...prac, ...mine]).values()].map(x => summary(x, reads[x.id], uid))
+  } : null;
 
   // unread count on the home-screen icon (iPhone home-screen app with notifications allowed, Android, desktop)
   useEffect(() => {
     if (!d || !navigator.setAppBadge) return;
     const n = d.refs.filter(r => r.unread && !r.archived && (r.mine || d.me.role === 'referrer')).length;
     (n ? navigator.setAppBadge(n) : navigator.clearAppBadge()).catch(() => {});
-  }, [d]);
+  }, [d && d.refs.filter(r => r.unread).length]);
 
   // in-app alerts: new referral for the on-call doctor, new unread messages, red unanswered every 15 min
   useEffect(() => {
@@ -206,23 +320,29 @@ function Main() {
     }
     seen.current = new Set(d.refs.map(r => r.id));
     unread.current = Object.fromEntries(d.refs.map(r => [r.id, r.unread]));
-  }, [d]);
+  }, [mine, prac, reads]);
 
+  const [, tick] = useState(0);
   useEffect(() => {
     const t = setInterval(() => {
       if (!d || !(d.status.oncall && d.status.oncall.id === d.me.id)) return;
       d.refs.forEach(r => {
         if (!isEsc(r)) return;
         const lvl = Math.floor((Date.now() - r.created) / RED_MS);
-        if (esc.current[r.id] !== lvl) { esc.current[r.id] = lvl; buzz(true); setD(x => ({ ...x })); }
+        if (esc.current[r.id] !== lvl) { esc.current[r.id] = lvl; buzz(true); tick(x => x + 1); }
       });
     }, 20000);
     return () => clearInterval(t);
-  }, [d]);
+  }, [d && d.refs.length, d && d.status.oncall && d.status.oncall.id]);
 
+  if (me === null) return html`<${CompleteProfile} user=${user} />`;   // signed up, but the EyeLink profile wasn't saved
+  if (me && me.status === 'pending') return html`<${Waiting} me=${me} />`;
+  if (me && me.status !== 'active') return html`<${Waiting} me=${me} />`;
   if (!d) return html`<div class="center muted">Loading EyeLink…</div>`;
+  const sync = async () => {};   // everything is live now; kept so screens can still call it after a change
   const props = { d, sync };
-  const page = openId ? html`<${Thread} ...${props} id=${openId} t=${thread && thread.ref.id === openId ? thread : threads.get(openId) || null} setT=${setThread} />`
+  const t = raw && raw.id === openId ? makeThread(raw, d.me, d.status) : null;
+  const page = openId ? html`<${Thread} ...${props} id=${openId} t=${t} setT=${() => {}} />`
     : hash === '#/new' ? html`<${NewReferral} ...${props} />`
     : hash === '#/oncall' ? html`<${OnCall} ...${props} />`
     : hash === '#/approvals' ? html`<${Approvals} ...${props} />`
@@ -246,8 +366,8 @@ function Header({ d, hash }) {
     ${staff && html`<nav>
       ${tab('', 'Referrals', d.refs.filter(r => r.unread).length)}
       ${staff && tab('#/oncall', 'On call')}
-      ${d.me.role === 'consultant' && tab('#/approvals', 'Approvals', d.pending)}
-      ${d.me.role === 'consultant' && tab('#/stats', 'Stats')}
+      ${d.me.admin && tab('#/approvals', 'People', d.pending)}
+      ${d.me.admin && tab('#/stats', 'Stats')}
     </nav>`}
   </header>`;
 }
@@ -306,14 +426,14 @@ function List({ d, sync }) {
   const staff = d.me.role !== 'referrer';
   const [p, setP] = useState(listPrefs), [older, setOlder] = useState(null), [draft, setDraft] = useState(null);
   const upd = patch => { Object.assign(listPrefs, patch); setP({ ...listPrefs }); };
-  useEffect(() => { if (!staff) api('getDraft').then(setDraft).catch(() => {}); }, []);
+  useEffect(() => { if (!staff) draftGet().then(setDraft).catch(() => {}); }, []);
   const seg = (key, opts) => html`<div class="seg">${opts.map(([v, label, n]) =>
     html`<button type="button" class=${p[key] === v ? 'on' : ''} onClick=${() => upd({ [key]: v })}>${label}${n ? html` <b class="badge">${n}</b>` : ''}</button>`)}</div>`;
   const unread = list => list.filter(r => r.unread).length || '';
   // archiving is instant on screen; put back if the server says no
   const archive = r => {
     r.archived = !r.archived; upd({});
-    api('archive', { id: r.id, on: r.archived }).then(() => sync(true)).catch(e => { r.archived = !r.archived; upd({}); alert(e.message); });
+    setArchived(r.id, r.archived).catch(e => { r.archived = !r.archived; upd({}); alert(e.message); });
   };
 
   if (!staff) {
@@ -343,7 +463,7 @@ function List({ d, sync }) {
   if (p.tab === 'mine') refs = all.filter(r => r.mine && r.archived === p.arch && match(r)).sort(SORTS.triage);
   else refs = all.filter(r => match(r) && (!p.status || STATUS_FILTERS[p.status](r)) && (!p.triage || r.triage === p.triage)
     && (!p.doc || r.assignee === p.doc || r.oncall === p.doc)).sort(SORTS[p.sort]);
-  const searchOld = async e => { e.preventDefault(); if (p.q.length >= 2) setOlder((await api('search', { q: p.q })).refs); };
+  const searchOld = async e => { e.preventDefault(); if (p.q.length >= 2) setOlder((await api('search', { q: p.q })).refs.map(x => summary(x, d.reads[x.id], d.me.id))); };
   const sel = (key, label, opts) => html`<label class="f mini"><span>${label}</span><select onChange=${e => upd({ [key]: e.target.value })}>
     ${opts.map(([v, t]) => html`<option value=${v} selected=${p[key] === v}>${t}</option>`)}</select></label>`;
   const waiting = d.refs.filter(r => STATUS_FILTERS.unreplied(r)).length;
@@ -408,30 +528,30 @@ function Viewer() {
 }
 
 const fileCache = new Map(), FILES = 'eyelink-files';
-async function fileUrl(id) {
-  if (fileCache.has(id)) return fileCache.get(id);
-  const key = location.origin + '/__file/' + id;
+// a stored file (attachment path or profile photo path), downloaded once and kept on the phone
+async function fileUrl(path) {
+  if (fileCache.has(path)) return fileCache.get(path);
+  const key = location.origin + '/__file/' + path;
   let res = null;
   try { res = await (await caches.open(FILES)).match(key); } catch (e) {}
   if (!res) {
-    const r = await api('getFile', { id }), bin = atob(r.data), a = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
-    res = new Response(new Blob([a], { type: r.mime }));
+    res = new Response(await getBlob(sref(storage, path.split('?')[0])));
     try { await (await caches.open(FILES)).put(key, res.clone()); } catch (e) {}
   }
   const u = URL.createObjectURL(await res.blob());
-  fileCache.set(id, u);
+  fileCache.set(path, u);
   return u;
 }
 const forgetFiles = () => { try { caches.delete(FILES); localStorage.removeItem('last'); } catch (e) {} };   // on log out: no patient data left on the phone
 const APP_JS = (document.querySelector('script[src*="app.js"]') || {}).src || location.href;
 const kitUrl = k => new URL('kit/' + k + '.jpg', APP_JS).href;   // toolkit pictures (kit/ folder)
 function Att({ f }) {
-  const [url, setUrl] = useState(f.kit ? kitUrl(f.kit) : fileCache.get(f.id));
+  const path = f.path || f.local || '';
+  const [url, setUrl] = useState(f.kit ? kitUrl(f.kit) : f.blobUrl || fileCache.get(path));
   useEffect(() => {
-    if (url) return;
-    fileUrl(f.id).then(setUrl).catch(() => setUrl('error'));
-  }, [f.id]);
+    if (url || !path) return;
+    fileUrl(path).then(setUrl).catch(() => setUrl('error'));
+  }, [path]);
   if (!url) return html`<span class="att muted">Loading ${f.name}…</span>`;
   if (url === 'error') return html`<span class="att muted">Can't open ${f.name}</span>`;
   if (/^image\//.test(f.mime)) return html`<img class="att" src=${url} alt=${f.name} onClick=${e => {   // every photo on this screen, so you can swipe between them
@@ -473,18 +593,6 @@ function People({ d, t, act, sync }) {
   </div>`;
 }
 
-// new ticks for my messages in the open chat, from a refresh where nothing else changed
-const retick = (t, k) => {
-  if (!t || t.ref.id !== k.id) return t;
-  let changed = false;
-  const msgs = t.msgs.map(m => {
-    if (!m.tick) return m;   // only my own messages carry a tick
-    const n = m.ts <= k.lastRead ? 'read' : m.ts <= k.lastSeen ? 'delivered' : 'sent';
-    if (n === m.tick) return m;
-    changed = true; return { ...m, tick: n };
-  });
-  return changed ? { ...t, msgs } : t;
-};
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 const TICK = { pending: html`<span class="tick" title="Sending">🕓</span>`, sent: html`<span class="tick" title="Sent">✓</span>`,
   delivered: html`<span class="tick" title="Delivered">✓✓</span>`, read: html`<span class="tick read" title="Read">✓✓</span>` };
@@ -496,6 +604,7 @@ function Thread({ d, id, t, setT, sync }) {
   const [ment, setMent] = useState([]), [sug, setSug] = useState(null), [kit, setKit] = useState(false);   // @mentions picked, suggestions shown, toolkit open
   const [ad, setAd] = useState(() => { const n = new Date(); return { d: n.getDate(), m: n.getMonth(), y: n.getFullYear() }; });   // appointment date wheels
   const end = useRef(), box = useRef(), sw = useRef(null);   // sw: a swipe-to-reply in progress
+  const [over, setOver] = useState(null);   // accept / advise shown at once, until the database has it
   useEffect(() => { end.current && end.current.scrollIntoView(); }, [t && t.msgs.length, pending.length]);
   useEffect(() => setReply(null), [t && t.ref.id]);
   if (!t) {   // first open this visit: what the list already knows, straight away
@@ -507,10 +616,12 @@ function Thread({ d, id, t, setT, sync }) {
       <p class="center muted">Loading chat…</p>
     </main>`;
   }
-  const r = t.ref, staff = d.me.role !== 'referrer';
+  const waiting = over && over.id === t.ref.id && t.ref.status !== over.status;
+  const r = waiting ? { ...t.ref, ...over } : t.ref, staff = d.me.role !== 'referrer';
+  if (waiting) t = { ...t, can: { ...t.can, outcome: false } };
   // ignore answers for a chat you've left; a lite answer (after sending) has no patient history, so keep the one we have
-  const fresh = res => setT(x => !x || x.ref.id === res.ref.id ? (res.history === undefined && x ? { ...res, history: x.history } : res) : x);
-  const act = async (label, fn) => { if (busy) return; setBusy(label); try { fresh(await fn()); } catch (e) { alert(e.message); } setBusy(''); };
+  const fresh = () => {};   // changes arrive live from the database; the server only answers ok / error
+  const act = async (label, fn) => { if (busy) return; setBusy(label); try { await fn(); } catch (e) { alert(e.message); } setBusy(''); };
 
   // messages show at once with a clock; the server's answer replaces them (same request id, so a retry never doubles up)
   const post = m => api('sendMessage', { id: r.id, text: m.text, fileIds: m.files.filter(f => f.id).map(f => f.id), kit: m.kit, mentions: m.mentions, replyTo: m.replyTo, rid: m.id })
@@ -578,10 +689,10 @@ function Thread({ d, id, t, setT, sync }) {
     const m = { id: 'tmp' + Date.now().toString(36), senderId: d.me.id, sender: 'You', kind: 'system', files: [], ts: Date.now(), refId: r.id,
       text: action === 'accept' ? 'ACCEPTED. Appointment: ' + apptLabel + ', ' + f.clinic + '. (saving…)' : 'MANAGEMENT ADVISED:\n' + f.advice + '\n(saving…)' };
     setPanel(''); setPending(p => [...p, m]);
-    setT(x => x && x.ref.id === r.id ? { ...x, ref: { ...x.ref, status: action === 'accept' ? 'accepted' : 'advised', apptDate: apptDate.getTime(), clinic: f.clinic }, can: { ...x.can, outcome: false } } : x);
+    setOver({ id: r.id, status: action === 'accept' ? 'accepted' : 'advised', apptDate: apptDate.getTime(), clinic: f.clinic });
     api(action, { id: r.id, ...f, rid: m.id })
-      .then(res => { fresh(res); setPending(p => p.filter(x => x.id !== m.id)); sync(true); })
-      .catch(er => { setPending(p => p.filter(x => x.id !== m.id)); alert(er.message); api('peek', { id: r.id }).then(fresh).catch(() => {}); });
+      .then(() => setPending(p => p.filter(x => x.id !== m.id)))
+      .catch(er => { setPending(p => p.filter(x => x.id !== m.id)); setOver(null); alert(er.message); });
   };
   const apptDate = new Date(ad.y, ad.m, ad.d), today0 = new Date(new Date().toDateString());
   const apptOk = apptDate.getDate() === ad.d && apptDate >= today0;
@@ -616,7 +727,7 @@ function Thread({ d, id, t, setT, sync }) {
         <button type="button" class="link print-btn" onClick=${printRef}>Print</button></div>
       ${(() => { const s = d.refs.find(x => x.id === r.id), on = !(s && s.archived);
         return html`<button type="button" class="btn alt sm" title=${on ? 'Hide from your active list until there is a new message' : ''}
-          onClick=${async () => { await api('archive', { id: r.id, on }); await sync(true); if (on) go(''); }}>${on ? 'Archive' : 'Unarchive'}</button>`; })()}
+          onClick=${async () => { await setArchived(r.id, on).catch(e => alert(e.message)); if (on) go(''); }}>${on ? 'Archive' : 'Unarchive'}</button>`; })()}
       <button type="button" class=${'btn sm' + (panel === 'people' ? '' : ' alt')} title="Who is in this chat" onClick=${() => setPanel(panel === 'people' ? '' : 'people')}>👥 ${t.members.length}</button>
     </div>
     ${panel === 'people' && html`<${People} d=${d} t=${t} act=${act} sync=${sync} />`}
@@ -649,7 +760,7 @@ function Thread({ d, id, t, setT, sync }) {
     </details>
 
     <div class="msgs" onTouchStart=${swStart} onTouchMove=${swMove} onTouchEnd=${swEnd} onDblClick=${e => replyTo(e.target.closest('.msg'))}>
-      ${[...t.msgs, ...pending.filter(m => m.refId === r.id)].map((m, i, all) => {
+      ${[...t.msgs, ...pending.filter(m => m.refId === r.id && !t.msgs.some(x => x.rid && x.rid === m.id))].map((m, i, all) => {
         const isNew = x => !!t.myReadAt && x.ts > t.myReadAt && x.senderId !== d.me.id && x.kind !== 'staff';
         const firstNew = isNew(m) && !all.slice(0, i).some(isNew);   // "New messages" line above the first one since I last looked
         return html`${firstNew && html`<div class="newline"><span>New messages</span></div>`}${bubble(m)}`;
@@ -713,13 +824,13 @@ function NewReferral({ d, sync }) {
   const sendId = useRef('ref' + Date.now().toString(36));   // same id on every Send tap: a referral is only ever saved once
   const loaded = useRef(false), focusEl = useRef(el => el && el.focus()).current;   // stable ref: focuses once when the box appears
   useEffect(() => {
-    api('getDraft').then(r => { setData(r.data || { files: [], step: 0 }); setStartedAt(r.startedAt || null); });
+    draftGet().then(r => { setData(r.data || { files: [], step: 0 }); setStartedAt(r.startedAt || null); });
     drainage().then(setDrain);
   }, []);
   useEffect(() => {   // autosave the draft to the cloud
     if (!data) return;
     if (!loaded.current) { loaded.current = true; return; }
-    const t = setTimeout(() => api('saveDraft', { data }).then(r => { setStartedAt(r.startedAt); setSaved('Draft saved ' + fmt(Date.now())); })
+    const t = setTimeout(() => draftSave(data).then(r => { setStartedAt(r.startedAt); setSaved('Draft saved ' + fmt(Date.now())); })
       .catch(() => setSaved('⚠ Draft not saved yet (no signal?). It retries when you type.')), 1200);
     return () => clearTimeout(t);
   }, [data]);
@@ -732,7 +843,7 @@ function NewReferral({ d, sync }) {
   const online = d.status.online, within = startedAt && Date.now() - startedAt < 864e5;
   if (!online && !within) return html`<main><div class="alert">${withTel(d.status.message)}</div>
     ${startedAt && html`<p>Your draft is older than 24 hours and can't be sent while referrals are offline.</p>
-      <button class="btn alt" onClick=${() => api('discardDraft').then(() => go(''))}>Discard draft</button>`}</main>`;
+      <button class="btn alt" onClick=${() => draftDiscard().then(() => go(''))}>Discard draft</button>`}</main>`;
 
   const me = d.me, step = data.step || 0;
   const set = k => e => { if (k === errField) { setErrField(''); setErr(''); } setData({ ...data, [k]: e.target.value }); };
@@ -942,7 +1053,7 @@ function NewReferral({ d, sync }) {
         <button class="btn" disabled=${!!busy}>${busy || (step < 3 ? 'Next ›' : 'Send referral')}</button>
       </div>
       <div class="row"><small class="muted">${saved}</small>
-        <button type="button" class="link" onClick=${() => confirm('Discard this draft?') && api('discardDraft').then(() => go(''))}>Discard draft</button></div>
+        <button type="button" class="link" onClick=${() => confirm('Discard this draft?') && draftDiscard().then(() => go(''))}>Discard draft</button></div>
     </form>`}
   </main>`;
 }
@@ -1090,7 +1201,7 @@ function ProfileForm({ me, onDone, onCancel }) {
 // ---------- on call ----------
 
 function OnCall({ d, sync }) {
-  const st = d.status, me = d.me, isMe = st.oncall && st.oncall.id === me.id, cons = me.role === 'consultant';
+  const st = d.status, me = d.me, isMe = st.oncall && st.oncall.id === me.id, cons = me.admin;
   const [staff, setStaff] = useState([]), [busy, setBusy] = useState(false);
   useEffect(() => { api('listStaff').then(r => setStaff(r.staff)).catch(() => {}); }, []);
   const act = async (action, data) => { setBusy(true); try { await api(action, data); await sync(true); } catch (e) { alert(e.message); } setBusy(false); };
@@ -1336,11 +1447,12 @@ function Approvals({ d, sync }) {
   const load = () => api('pendingUsers').then(setData).catch(e => alert(e.message));
   useEffect(() => { load(); }, []);
   const act = async (action, args) => { try { await api(action, args); load(); sync(true); } catch (e) { alert(e.message); } };
+  // a password-reset link to send by WhatsApp / SMS when someone can't get the email
   const recovery = async u => {
     try {
-      const r = await api('recoveryCode', { id: u.id });
-      alert('Phone ' + r.name + ' on ' + r.phone + ' and give them this code: ' + r.code +
-        '\n\nThey tap "Forgot password?", enter their cell number, then this code and a new password. It works for 30 minutes.');
+      const r = await api('recoveryLink', { id: u.id }), text = 'EyeLink GSH: tap this link to set a new password: ' + r.link;
+      if (navigator.share) await navigator.share({ text }).catch(() => {});
+      else { await navigator.clipboard.writeText(text).catch(() => {}); alert('Link copied. Send it to ' + r.name + ' (' + r.phone + ') by WhatsApp or SMS.'); }
     } catch (e) { alert(e.message); }
   };
   if (!data) return html`<main class="center muted">Loading…</main>`;
@@ -1357,12 +1469,12 @@ function Approvals({ d, sync }) {
     <p class="muted"><small>They're approved automatically when they sign up with this cell number and surname. Edit the list in the Sheet's Invites tab.</small></p>
     ${data.waiting.map(w => html`<div class="row card"><span><b>${w.surname}</b> · ${ROLES[w.role] || w.role}</span>${tel(w.phone)}</div>`)}
 
-    <h2>Staff with access (${data.staff.length})</h2>
-    <button type="button" class="link" onClick=${() => setOpen(!open)}>${open ? 'Hide' : 'Show'} staff, recovery codes and remove access</button>
-    ${open && data.staff.map(u => html`<div class="card">
-      <b>${u.name}</b><br /><small>${u.email} · ${tel(u.phone)}${u.approvedBy ? ' · approved by ' + u.approvedBy : ''}</small>
+    <h2>People with access (${data.staff.length} staff, ${(data.referrers || []).length} referrers)</h2>
+    <button type="button" class="link" onClick=${() => setOpen(!open)}>${open ? 'Hide' : 'Show'} people, reset links and remove access</button>
+    ${open && [...data.staff, ...(data.referrers || [])].map(u => html`<div class="card">
+      <b>${u.name}</b><br /><small>${u.institution ? u.institution + ' · ' : ''}${u.email} · ${tel(u.phone)}${u.approvedBy ? ' · approved by ' + u.approvedBy : ''}</small>
       ${u.id !== d.me.id && html`<div class="row">
-        <button type="button" class="btn alt sm" onClick=${() => recovery(u)}>Recovery code</button>
+        <button type="button" class="btn alt sm" onClick=${() => recovery(u)}>Send reset link</button>
         <button type="button" class="btn alt sm" onClick=${() => confirm('Remove EyeLink access for ' + u.name + '?') && act('revoke', { id: u.id })}>Remove access</button>
       </div>`}
     </div>`)}
@@ -1375,13 +1487,8 @@ function Approvals({ d, sync }) {
 function Avatar({ u, size = 36 }) {
   const [url, setUrl] = useState(u.photo ? fileCache.get(u.photo) : null);
   useEffect(() => {
-    if (!u.photo || fileCache.get(u.photo)) { setUrl(u.photo ? fileCache.get(u.photo) : null); return; }
-    api('getFile', { id: u.photo }).then(r => {
-      const bin = atob(r.data), a = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
-      const x = URL.createObjectURL(new Blob([a], { type: r.mime }));
-      fileCache.set(u.photo, x); setUrl(x);
-    }).catch(() => setUrl(null));
+    if (!u.photo) { setUrl(null); return; }
+    fileUrl(u.photo).then(setUrl).catch(() => setUrl(null));   // photos/{uid}?v=… : the version makes a new photo download fresh
   }, [u.photo]);
   const initials = ((u.first || u.name || '?')[0] + (u.surname || '')[0]).toUpperCase();
   return url ? html`<img class="avatar" src=${url} alt="" style=${{ width: size + 'px', height: size + 'px' }} />`
@@ -1393,21 +1500,21 @@ async function squarePhoto(file) {
   const bmp = await createImageBitmap(file), side = Math.min(bmp.width, bmp.height), c = document.createElement('canvas');
   c.width = c.height = 256;
   c.getContext('2d').drawImage(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side, 0, 0, 256, 256);
-  return { name: 'profile.jpg', mime: 'image/jpeg', data: c.toDataURL('image/jpeg', 0.85).split(',')[1] };
+  return new Promise(ok => c.toBlob(ok, 'image/jpeg', 0.85));
 }
 
 function Me({ d, sync }) {
   const u = d.me, [edit, setEdit] = useState(false), [busy, setBusy] = useState('');
   if (edit) return html`<main><${ProfileForm} me=${u} onCancel=${() => setEdit(false)} onDone=${async () => { await sync(true); setEdit(false); }} /></main>`;
-  const logout = async () => { try { await api('logout'); } catch (e) {} forgetFiles(); localStorage.removeItem('token'); location.hash = ''; location.reload(); };
+  const logout = async () => { forgetFiles(); location.hash = ''; await signOut(auth); };
   const photo = async e => {
     const f = e.target.files[0]; e.target.value = '';
     if (!f) return;
     setBusy('Uploading photo…');
-    try { const up = await api('uploadFile', await squarePhoto(f)); await api('setPhoto', { id: up.file.id }); await sync(true); } catch (x) { alert(x.message); }
+    try { await uploadBytes(sref(storage, 'photos/' + u.id), await squarePhoto(f), { contentType: 'image/jpeg' }); await api('setPhoto', { on: true }); } catch (x) { alert(x.message); }
     setBusy('');
   };
-  const removePhoto = async () => { setBusy('Removing…'); try { await api('setPhoto', { id: '' }); await sync(true); } catch (x) { alert(x.message); } setBusy(''); };
+  const removePhoto = async () => { setBusy('Removing…'); try { await api('setPhoto', { on: false }); } catch (x) { alert(x.message); } setBusy(''); };
   return html`<main>
     <a href="#" class="back-top">‹ Back to referrals</a>
     <div class="card profile">
@@ -1476,87 +1583,159 @@ function Support({ me, open: start, onClose }) {
 
 // ---------- login / sign up / reset ----------
 
-const SPAM_TIP = ' Not in your inbox? Check Spam and Promotions and search "EyeLink". Tap "Not spam" so future codes arrive normally.';
-function Auth({ onToken }) {
+const SPAM_TIP = ' Not in your inbox? Check Spam and Promotions and search "EyeLink". Tap "Not spam" so future emails arrive normally.';
+const APP_HOME = location.origin + location.pathname;
+const authMsg = e => {   // Firebase login errors in plain words
+  const c = String(e && e.code || '');
+  return /invalid-credential|wrong-password|user-not-found|invalid-email/.test(c) ? 'Wrong email/cell number or password'
+    : /too-many-requests/.test(c) ? 'Too many attempts. Wait a few minutes or reset your password.'
+    : /email-already-in-use/.test(c) ? 'This email is already registered. Please use "Forgot password?" to get into your account.'
+    : /weak-password/.test(c) ? 'Password must be at least 8 characters'
+    : /network-request-failed/.test(c) ? 'No connection. Check your signal and try again.'
+    : (e && e.message) || 'Something went wrong';
+};
+const field = (label, name, attrs = {}) => html`<label class="f" key=${name}><span>${label}${attrs.required ? ' *' : ''}</span><input name=${name} ...${attrs} /></label>`;
+const AuthShell = ({ children }) => html`<div class="auth">
+  <img src="ophthalmology-logo.png" class="logo" alt="UCT Ophthalmology" />
+  <h1>EyeLink <span>GSH</span></h1>
+  <p class="muted">Referrals to Groote Schuur Hospital Ophthalmology</p>
+  ${children}
+</div>`;
+
+// the EyeLink part of an account: who you are, how to reach you, what you do (used at sign-up and if that step was interrupted)
+function ProfileFields({ staff, setStaff, prof, setProf }) {
+  return html`
+    <div class="seg"><button type="button" class=${!staff ? 'on' : ''} onClick=${() => setStaff(false)}>I refer patients</button>
+      <button type="button" class=${staff ? 'on' : ''} onClick=${() => setStaff(true)}>GSH Ophthalmology staff</button></div>
+    ${field('Name', 'name', { required: true })}
+    ${field('Surname', 'surname', { required: true })}
+    ${field('What should others call you?', 'callMe', { required: true, maxlength: 40, placeholder: 'e.g. Dr J Josephs, Mrs K Coetzee, or Kate' })}
+    ${field('Cell number', 'phone', { type: 'tel', required: true, placeholder: '082 123 4567' })}
+    ${staff ? html`<label class="f"><span>Role *</span><select name="staffRole" required><option value="">Choose…</option>
+        ${Object.keys(ROLES).map(k => html`<option value=${k}>${ROLES[k]}</option>`)}</select><small>A consultant approves staff accounts. If GSH pre-registered your cell number and surname, you're in straight away.</small></label>`
+      : html`${field('Institution / place of work', 'institution', { required: true })}
+        <label class="f"><span>Profession *</span><select name="profession" required onChange=${e => setProf(e.target.value)}>
+          <option value="">Choose…</option>${PROFESSIONS.map(p => html`<option value=${p} selected=${p === prof}>${p}</option>`)}</select></label>
+        ${prof === 'Other' && field('Your profession', 'professionOther', { required: true })}
+        ${field('HPCSA number', 'hpcsa')}
+        ${field('Degree / qualification', 'degree')}`}`;
+}
+const profileOf = (f, staff) => {
+  if (!normPhone(f.phone)) throw new Error('Enter a valid cell number, e.g. 082 123 4567');
+  const out = { name: f.name, surname: f.surname, callMe: f.callMe, phone: f.phone };
+  if (staff) out.staffRole = f.staffRole;
+  else Object.assign(out, { institution: f.institution, profession: f.profession === 'Other' ? f.professionOther : f.profession, hpcsa: f.hpcsa, degree: f.degree });
+  return out;
+};
+
+function Auth() {
   const [mode, setMode] = useState('login'), [msg, setMsg] = useState(''), [busy, setBusy] = useState(false);
-  const [staff, setStaff] = useState(false), [prof, setProf] = useState(''), [resetEmail, setResetEmail] = useState(''), [signEmail, setSignEmail] = useState('');
-  const done = r => r.pending ? setMode('pending') : onToken(r.token);
+  const [staff, setStaff] = useState(false), [prof, setProf] = useState('');
   const submit = fn => async e => {
     e.preventDefault(); setMsg(''); setBusy(true);
-    try { await fn(Object.fromEntries(new FormData(e.target))); } catch (x) { setMsg(x.message); }
+    try { await fn(Object.fromEntries(new FormData(e.target))); } catch (x) { setMsg(authMsg(x)); }
     setBusy(false);
   };
+  // email, or the account's cell number (the server checks the password, then tells us which email to log in with)
+  const login = submit(async f => {
+    const who = f.email.trim();
+    try { localStorage.setItem('lastLogin', who); } catch (e) {}
+    const email = /@/.test(who) ? who : (await api('phoneLogin', { phone: who, password: f.password })).email;
+    await signInWithEmailAndPassword(auth, email, f.password);
+  });
   const signup = submit(async f => {
     if (f.password !== f.password2) throw new Error('Passwords do not match');
-    if (!normPhone(f.phone)) throw new Error('Enter a valid cell number, e.g. 082 123 4567');
-    if (!staff && f.profession === 'Other') f.profession = f.professionOther;
-    done(await api('signup', { ...f, email: signEmail }));
+    const profile = profileOf(f, staff);
+    const cred = await createUserWithEmailAndPassword(auth, f.email.trim(), f.password);
+    sendEmailVerification(cred.user, { url: APP_HOME }).catch(() => {});
+    try { localStorage.setItem('pendingProfile', JSON.stringify(profile)); } catch (e) {}
+    await api('completeSignup', profile);
+    try { localStorage.removeItem('pendingProfile'); } catch (e) {}
   });
-  const sendCode = submit(async f => {
-    await api('signupCode', { email: f.email });
-    setSignEmail(f.email.trim());
-    setMsg('A 6-digit code has been emailed to ' + f.email.trim() + '.' + SPAM_TIP);
+  const reset = submit(async f => {
+    const who = f.email.trim();
+    if (/@/.test(who)) await sendPasswordResetEmail(auth, who, { url: APP_HOME }).catch(e => { if (!/user-not-found/.test(e.code || '')) throw e; });
+    else await api('resetByPhone', { phone: who });
+    setMsg('If that matches an account, we have emailed it a link to set a new password.' + SPAM_TIP + " Can't get the email? Ask a GSH consultant to send you a reset link by WhatsApp.");
   });
-  // key: a new step's box (e.g. the code) must not reuse the previous step's box and keep its text (the email)
-  const field = (label, name, attrs = {}) => html`<label class="f" key=${name}><span>${label}${attrs.required ? ' *' : ''}</span><input name=${name} ...${attrs} /></label>`;
 
-  return html`<div class="auth">
-    <img src="ophthalmology-logo.png" class="logo" alt="UCT Ophthalmology" />
-    <h1>EyeLink <span>GSH</span></h1>
-    <p class="muted">Referrals to Groote Schuur Hospital Ophthalmology</p>
+  return html`<${AuthShell}>
     ${mode === 'support' ? html`<${Support} open=${true} onClose=${() => setMode('login')} />`
-    : mode === 'pending' ? html`<div class="card"><b>Account awaiting approval</b><p>A GSH Ophthalmology consultant needs to approve your staff account. You'll get an email when it's approved.</p>
-        <button class="link" onClick=${() => setMode('login')}>Back to log in</button></div>`
-    : mode === 'login' ? html`<form class="card" onSubmit=${submit(async f => { localStorage.setItem('lastLogin', f.email.trim()); done(await api('login', f)); })}>
-        ${field('Email or cell number', 'email', { required: true, autocomplete: 'username', autocapitalize: 'off', value: localStorage.getItem('lastLogin') || '' })}
+    : mode === 'login' ? html`<form class="card" onSubmit=${login}>
+        ${field('Email or cell number', 'email', { required: true, autocomplete: 'username', autocapitalize: 'off', value: (() => { try { return localStorage.getItem('lastLogin') || ''; } catch (e) { return ''; } })() })}
         ${field('Password', 'password', { type: 'password', required: true, autocomplete: 'current-password' })}
-        <button class="btn big" disabled=${busy}>Log in</button>
-        <div class="row"><button type="button" class="link" onClick=${() => setMode('signup')}>Create account</button>
-          <button type="button" class="link" onClick=${() => setMode('reset')}>Forgot password?</button></div>
+        <button class="btn big" disabled=${busy}>${busy ? 'Logging in…' : 'Log in'}</button>
+        <div class="row"><button type="button" class="link" onClick=${() => { setMode('signup'); setMsg(''); }}>Create account</button>
+          <button type="button" class="link" onClick=${() => { setMode('reset'); setMsg(''); }}>Forgot password?</button></div>
         ${navigator.standalone === false && html`<p class="muted"><small><b>Stay logged in on iPhone:</b> open this page in Safari (not inside another app), tap Share, then "Add to Home Screen", and use EyeLink from that icon.</small></p>`}
       </form>`
-    : mode === 'signup' && !signEmail ? html`<form class="card" onSubmit=${sendCode}>
-        <p><b>Create account</b><br /><small class="muted">First we email you a code to confirm your address.</small></p>
-        ${field('Email', 'email', { type: 'email', required: true, autocomplete: 'email' })}
-        <button class="btn big" disabled=${busy}>Email me a code</button>
-        <button type="button" class="link" onClick=${() => setMode('login')}>I already have an account</button>
-      </form>`
     : mode === 'signup' ? html`<form class="card" onSubmit=${signup}>
-        ${field('6-digit code from your email', 'code', { inputmode: 'numeric', required: true, maxlength: 6, autocomplete: 'one-time-code' })}
-        <small class="muted">Email: ${signEmail} <button type="button" class="link" onClick=${() => { setSignEmail(''); setMsg(''); }}>change</button></small>
-        <div class="seg"><button type="button" class=${!staff ? 'on' : ''} onClick=${() => setStaff(false)}>I refer patients</button>
-          <button type="button" class=${staff ? 'on' : ''} onClick=${() => setStaff(true)}>GSH Ophthalmology staff</button></div>
-        ${field('Name', 'name', { required: true })}
-        ${field('Surname', 'surname', { required: true })}
-        ${field('What should others call you?', 'callMe', { required: true, maxlength: 40, placeholder: 'e.g. Dr J Josephs, Mrs K Coetzee, or Kate' })}
-        ${field('Cell number', 'phone', { type: 'tel', required: true, placeholder: '082 123 4567' })}
-        ${staff ? html`<label class="f"><span>Role *</span><select name="staffRole" required><option value="">Choose…</option>
-            ${Object.keys(ROLES).map(k => html`<option value=${k}>${ROLES[k]}</option>`)}</select><small>A consultant approves staff accounts. If GSH pre-registered your cell number and surname, you're in straight away.</small></label>
-`
-          : html`${field('Institution / place of work', 'institution', { required: true })}
-            <label class="f"><span>Profession *</span><select name="profession" required onChange=${e => setProf(e.target.value)}>
-              <option value="">Choose…</option>${PROFESSIONS.map(p => html`<option value=${p} selected=${p === prof}>${p}</option>`)}</select></label>
-            ${prof === 'Other' && field('Your profession', 'professionOther', { required: true })}
-            ${field('HPCSA number', 'hpcsa')}
-            ${field('Degree / qualification', 'degree')}`}
+        <p><b>Create account</b><br /><small class="muted">After this we email you a link to confirm your address.</small></p>
+        ${field('Email', 'email', { type: 'email', required: true, autocomplete: 'email', autocapitalize: 'off' })}
+        <${ProfileFields} staff=${staff} setStaff=${setStaff} prof=${prof} setProf=${setProf} />
         ${field('Password', 'password', { type: 'password', required: true, minlength: 8, autocomplete: 'new-password' })}
         ${field('Confirm password', 'password2', { type: 'password', required: true, minlength: 8, autocomplete: 'new-password' })}
-        <button class="btn big" disabled=${busy}>Create account</button>
-        <button type="button" class="link" onClick=${() => setMode('login')}>I already have an account</button>
+        <button class="btn big" disabled=${busy}>${busy ? 'Creating your account…' : 'Create account'}</button>
+        <button type="button" class="link" onClick=${() => { setMode('login'); setMsg(''); }}>I already have an account</button>
       </form>`
-    : html`<form class="card" onSubmit=${submit(async f => {
-          if (!resetEmail) { await api('requestReset', f); setResetEmail(f.email); setMsg('If that matches an account, a 6-digit code has been emailed to it.' + SPAM_TIP + ' Lost access to that email? Ask a GSH consultant to phone you a recovery code.'); }
-          else done(await api('resetPassword', { ...f, email: resetEmail }));
-        })}>
-        ${!resetEmail ? field('Email or cell number', 'email', { required: true, autocapitalize: 'off' })
-          : html`${field('6-digit code from your email', 'code', { inputmode: 'numeric', required: true, maxlength: 6 })}
-            ${field('New password', 'password', { type: 'password', required: true, minlength: 8, autocomplete: 'new-password' })}`}
-        <button class="btn big" disabled=${busy}>${resetEmail ? 'Set new password' : 'Email me a code'}</button>
-        <button type="button" class="link" onClick=${() => { setMode('login'); setResetEmail(''); }}>Back to log in</button>
+    : html`<form class="card" onSubmit=${reset}>
+        <p><b>Forgot password</b><br /><small class="muted">We email you a link to set a new password.</small></p>
+        ${field('Email or cell number', 'email', { required: true, autocapitalize: 'off' })}
+        <button class="btn big" disabled=${busy}>Email me a link</button>
+        <button type="button" class="link" onClick=${() => { setMode('login'); setMsg(''); }}>Back to log in</button>
       </form>`}
     ${mode !== 'support' && html`<button type="button" class="link" onClick=${() => { setMode('support'); setMsg(''); }}>Need help? Contact support</button>`}
     ${msg && html`<div class="alert">${msg}${/already registered/.test(msg) && html`<br /><button type="button" class="btn" onClick=${() => { setMode('reset'); setMsg(''); }}>Forgot password?</button>`}</div>`}
-  </div>`;
+  </${AuthShell}>`;
+}
+
+// signed up, email not confirmed yet: tap the link in the email, then come back
+function Verify({ user }) {
+  const [msg, setMsg] = useState(''), [busy, setBusy] = useState(false);
+  const check = async () => {
+    setBusy(true); setMsg('');
+    try { await user.reload(); if (auth.currentUser.emailVerified) { await auth.currentUser.getIdToken(true); location.reload(); } else setMsg('Not confirmed yet. Tap the link in the email first.' + SPAM_TIP); }
+    catch (e) { setMsg(authMsg(e)); }
+    setBusy(false);
+  };
+  useEffect(() => { const f = () => { if (!document.hidden) user.reload().then(() => { if (auth.currentUser && auth.currentUser.emailVerified) location.reload(); }).catch(() => {}); };
+    document.addEventListener('visibilitychange', f); return () => document.removeEventListener('visibilitychange', f); }, []);
+  return html`<${AuthShell}><div class="card">
+    <b>Confirm your email</b>
+    <p>We emailed a link to <b>${user.email}</b>. Tap it, then come back here.</p>
+    <button class="btn big" disabled=${busy} onClick=${check}>I've confirmed it</button>
+    <div class="row"><button type="button" class="link" onClick=${() => sendEmailVerification(user, { url: APP_HOME }).then(() => setMsg('Sent again.' + SPAM_TIP)).catch(e => setMsg(authMsg(e)))}>Send the email again</button>
+      <button type="button" class="link" onClick=${() => signOut(auth)}>Log out</button></div>
+  </div>${msg && html`<div class="alert">${msg}</div>`}</${AuthShell}>`;
+}
+
+// the login exists but its EyeLink profile wasn't saved (e.g. signal lost during sign-up)
+function CompleteProfile({ user }) {
+  const [staff, setStaff] = useState(false), [prof, setProf] = useState(''), [msg, setMsg] = useState(''), [busy, setBusy] = useState(false);
+  useEffect(() => {   // finish it straight away if the sign-up form's answers are still on this phone
+    let p = null; try { p = JSON.parse(localStorage.getItem('pendingProfile')); } catch (e) {}
+    if (p) api('completeSignup', p).then(() => { try { localStorage.removeItem('pendingProfile'); } catch (e) {} }).catch(e => setMsg(e.message));
+  }, []);
+  const save = async e => {
+    e.preventDefault(); setBusy(true); setMsg('');
+    try { await api('completeSignup', profileOf(Object.fromEntries(new FormData(e.target)), staff)); } catch (x) { setMsg(x.message); }
+    setBusy(false);
+  };
+  return html`<${AuthShell}><form class="card" onSubmit=${save}>
+    <p><b>Finish your account</b><br /><small class="muted">${user.email}</small></p>
+    <${ProfileFields} staff=${staff} setStaff=${setStaff} prof=${prof} setProf=${setProf} />
+    <button class="btn big" disabled=${busy}>Save</button>
+    <button type="button" class="link" onClick=${() => signOut(auth)}>Log out</button>
+  </form>${msg && html`<div class="alert">${msg}</div>`}</${AuthShell}>`;
+}
+
+// staff account waiting for a consultant (or removed / rejected)
+function Waiting({ me }) {
+  return html`<${AuthShell}><div class="card">
+    ${me.status === 'pending' ? html`<b>Account awaiting approval</b><p>A GSH Ophthalmology consultant needs to approve your staff account. This page opens EyeLink by itself once you're approved.</p>`
+      : html`<b>This account is not active</b><p>Contact GSH Ophthalmology if you think this is a mistake.</p>`}
+    <button type="button" class="link" onClick=${() => signOut(auth)}>Log out</button>
+  </div><${Support} me=${null} /></${AuthShell}>`;
 }
 
 // Home-screen apps keep an open page for days. Whenever the app comes back into view (and every 5 min),

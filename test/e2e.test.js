@@ -69,6 +69,7 @@ assert(/already registered.*Forgot password/.test(post('signupCode', { email: ' 
 assert.strictEqual(gas.outbox.length, mails, 'no email sent for an existing account');
 fails('signup', { name: 'X', surname: 'Y', email: 'optom@example.com', phone: '0820000003', password: 'password2', institution: 'a', profession: 'b', code: null }, /expired/);
 assert(ok('signup', { name: 'Reg', surname: 'Istrar', email: 'reg@example.com', phone: '0820000004', password: 'password3', staffRole: 'registrar' }).pending);
+assert.strictEqual(ok('signup', { name: 'Katherine', surname: 'Coetzee', callMe: 'Kate', email: 'kate@example.com', phone: '0820000077', password: 'password9', institution: 'Obs', profession: 'Optometrist' }).token && rows('Users').find(x => x.email === 'kate@example.com').callMe, 'Kate', 'display name chosen at sign-up');
 assert(ok('signup', { name: 'Mo', surname: 'Officer', email: 'mo@example.com', phone: '0820000005', password: 'password4', staffRole: 'mo' }).pending);
 assert(ok('login', { email: 'reg@example.com', password: 'password3' }).pending, 'pending cannot log in');
 fails('pendingUsers', { token: opt }, /Consultants only/);
@@ -121,14 +122,14 @@ fails('submitReferral', { token: opt, data: { ...base, referrerConfirmed: false 
 fails('submitReferral', { token: reg, data: base }, /staff cannot send/);
 fails('updateProfile', { token: opt, name: 'Olive', surname: 'Optom', phone: 'x', institution: 'a', profession: 'b' }, /valid cell/);
 assert.strictEqual(ok('updateProfile', { token: opt, name: 'Olive', surname: 'Optom', phone: '083 111 2222', institution: 'Obs Eye Care', profession: 'Optometrist' }).me.institution, 'Obs Eye Care');
-// "Dr" only for an MP number; the preferred name replaces the first name everywhere names are shown
+// the name others see is what the person chose (sign-up or profile); empty = first name + surname; no MP magic
 {
   const P = { token: opt, name: 'Olive', surname: 'Optom', phone: '083 111 2222', institution: 'Obs Eye Care', profession: 'Optometrist' };
-  assert.strictEqual(ok('updateProfile', { ...P, hpcsa: 'OP 123' }).me.name, 'Olive Optom (Optometrist)', 'OP number: no Dr');
-  const me = ok('updateProfile', { ...P, hpcsa: 'mp0123456', callMe: 'Liv' }).me;
-  assert(me.name === 'Dr Liv Optom (Optometrist)' && me.first === 'Olive' && me.callMe === 'Liv', 'Dr + preferred name');
+  assert.strictEqual(ok('updateProfile', { ...P, hpcsa: 'MP 0123456' }).me.name, 'Olive Optom (Optometrist)', 'MP number adds nothing');
+  const me = ok('updateProfile', { ...P, callMe: 'Dr O Optom' }).me;
+  assert(me.name === 'Dr O Optom (Optometrist)' && me.first === 'Olive' && me.callMe === 'Dr O Optom', 'chosen display name');
   ok('updateProfile', { ...P, hpcsa: 'OP123' });   // back as before for the rest of the tests
-  assert.strictEqual(ok('sync', { token: opt }).me.name, 'Olive Optom (Optometrist)', 'empty preferred name = first name');
+  assert.strictEqual(ok('sync', { token: opt }).me.name, 'Olive Optom (Optometrist)', 'empty = first name + surname');
 }
 const refId = ok('submitReferral', { token: opt, data: base }).id;
 let ref = rows('Referrals')[0];

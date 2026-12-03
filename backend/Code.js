@@ -100,7 +100,7 @@ var PUBLIC = {
       institution: owner || staff || inv ? 'GSH Ophthalmology' : clean_(r.institution),
       profession: owner || staff || inv ? '' : clean_(r.profession),
       approvedBy: inv ? 'Pre-approved list' : '',
-      hpcsa: clean_(r.hpcsa), degree: clean_(r.degree), pushTokens: '[]'
+      hpcsa: clean_(r.hpcsa), degree: clean_(r.degree), pushTokens: '[]', callMe: clean_(r.callMe, 40)
     };
     return locked_(function () {
       if (find_('Users', 'email', email)) throw new Error('An account with this email already exists. Log in or reset your password.');

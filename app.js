@@ -962,16 +962,15 @@ function ProfileForm({ me, onDone, onCancel }) {
     <h3>Edit my details</h3>
     ${field('Name', 'name', me.first, { required: true })}
     ${field('Surname', 'surname', me.surname, { required: true })}
-    <label class="f"><span>What would you like to be called?</span><input name="callMe" maxlength="40" value=${me.callMe || ''} placeholder=${me.first} />
-      <small class="muted">Shown to others instead of your first name, e.g. Johan instead of Johannes. Leave empty to use your first name.</small></label>
+    <label class="f"><span>What should others call you?</span><input name="callMe" maxlength="40" value=${me.callMe || ''} placeholder="e.g. Dr J Josephs, Mrs K Coetzee, or Kate" />
+      <small class="muted">This is how your name appears to everyone in EyeLink. Leave empty to show ${me.first} ${me.surname}.</small></label>
     ${field('Cell number', 'phone', me.phone, { type: 'tel', required: true })}
     ${!staff && html`
       ${field('Place of work', 'institution', me.institution, { required: true })}
       <label class="f"><span>Profession *</span><select name="profession" required onChange=${e => setProf(e.target.value)}>
         <option value="">Choose…</option>${PROFESSIONS.map(p => html`<option value=${p} selected=${p === prof}>${p}</option>`)}</select></label>
       ${prof === 'Other' && field('Your profession', 'professionOther', PROFESSIONS.includes(me.profession) ? '' : me.profession, { required: true })}`}
-    <label class="f"><span>HPCSA number</span><input name="hpcsa" value=${me.hpcsa || ''} placeholder="e.g. MP 0123456" />
-      <small class="muted">An MP (medical practitioner) number puts "Dr" before your name.</small></label>
+    ${field('HPCSA number', 'hpcsa', me.hpcsa)}
     ${field('Degree / qualification', 'degree', me.degree)}
     <label class="f"><span>About me</span><textarea name="about" rows="4" maxlength="1000" placeholder="Special interests, qualifications, practice address, hours, how best to reach you">${me.about || ''}</textarea></label>
     ${err && html`<div class="alert">${err}</div>`}
@@ -1276,7 +1275,7 @@ function Avatar({ u, size = 36 }) {
       fileCache.set(u.photo, x); setUrl(x);
     }).catch(() => setUrl(null));
   }, [u.photo]);
-  const initials = ((u.callMe || u.first || u.name || '?')[0] + (u.surname || '')[0]).toUpperCase();
+  const initials = ((u.first || u.name || '?')[0] + (u.surname || '')[0]).toUpperCase();
   return url ? html`<img class="avatar" src=${url} alt="" style=${{ width: size + 'px', height: size + 'px' }} />`
     : html`<span class="avatar initials" style=${{ width: size + 'px', height: size + 'px', fontSize: size * 0.4 + 'px' }} aria-hidden="true">${initials}</span>`;
 }
@@ -1316,7 +1315,7 @@ function Me({ d, sync }) {
     </div>
     <div class="card">
       <dl>
-        <dt>Called</dt><dd>${u.callMe || u.first}</dd>
+        <dt>Others call me</dt><dd>${short(u.name)}</dd>
         <dt>Email</dt><dd>${u.email}</dd>
         <dt>Cell</dt><dd>${u.phone}</dd>
         <dt>Place of work</dt><dd>${u.institution}</dd>
@@ -1419,15 +1418,16 @@ function Auth({ onToken }) {
           <button type="button" class=${staff ? 'on' : ''} onClick=${() => setStaff(true)}>GSH Ophthalmology staff</button></div>
         ${field('Name', 'name', { required: true })}
         ${field('Surname', 'surname', { required: true })}
+        ${field('What should others call you?', 'callMe', { required: true, maxlength: 40, placeholder: 'e.g. Dr J Josephs, Mrs K Coetzee, or Kate' })}
         ${field('Cell number', 'phone', { type: 'tel', required: true, placeholder: '082 123 4567' })}
         ${staff ? html`<label class="f"><span>Role *</span><select name="staffRole" required><option value="">Choose…</option>
             ${Object.keys(ROLES).map(k => html`<option value=${k}>${ROLES[k]}</option>`)}</select><small>A consultant approves staff accounts. If GSH pre-registered your cell number and surname, you're in straight away.</small></label>
-            ${field('HPCSA number', 'hpcsa', { placeholder: 'e.g. MP 0123456' })}`
+`
           : html`${field('Institution / place of work', 'institution', { required: true })}
             <label class="f"><span>Profession *</span><select name="profession" required onChange=${e => setProf(e.target.value)}>
               <option value="">Choose…</option>${PROFESSIONS.map(p => html`<option value=${p} selected=${p === prof}>${p}</option>`)}</select></label>
             ${prof === 'Other' && field('Your profession', 'professionOther', { required: true })}
-            ${field('HPCSA number', 'hpcsa', { placeholder: 'e.g. MP 0123456' })}
+            ${field('HPCSA number', 'hpcsa')}
             ${field('Degree / qualification', 'degree')}`}
         ${field('Password', 'password', { type: 'password', required: true, minlength: 8, autocomplete: 'new-password' })}
         ${field('Confirm password', 'password2', { type: 'password', required: true, minlength: 8, autocomplete: 'new-password' })}

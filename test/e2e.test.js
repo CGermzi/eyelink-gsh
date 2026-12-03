@@ -368,18 +368,18 @@ assert(!refView.history.length && !refView.msgs.some(m => /Same patient/.test(m.
 fails('resetDemo', { token: reg2 }, /Consultants only/);
 ok('resetDemo', { token: owner });
 const demos = rows('Referrals').filter(x => x.demo === 'yes').map(x => x.id).sort();
-assert.deepStrictEqual(demos, ['RDEMO1', 'RDEMO2']);
+assert.deepStrictEqual(demos, ['RDEMO1', 'RDEMO2', 'RDEMO3', 'RDEMO4', 'RDEMO5', 'RDEMO6']);
 assert(!rows('Messages').some(m => m.referralId === again), 'old demo chat deleted');
 const d2 = ok('open', { token: reg2, id: 'RDEMO2' });
 assert(d2.members.some(m => /Casper G/.test(m.name)) && d2.ref.assignee === 'Casper G (Consultant)' && d2.can.message, 'demo referral comes to the owner');
 assert(ok('open', { token: owner, id: 'RDEMO1' }).msgs.some(m => m.senderId === ownerId && /Lindiwe/.test(m.text)), 'owner wrote the replies');
 assert(d2.msgs.find(m => m.replyTo).replyTo === d2.msgs[3].id, 'demo reply points at the photo request');
 ok('resetDemo', { token: owner });
-assert.strictEqual(rows('Referrals').filter(x => x.demo === 'yes').length, 2, 'reset twice: still two');
+assert.strictEqual(rows('Referrals').filter(x => x.demo === 'yes').length, 6, 'reset twice: still six');
 // a deploy with new examples swaps them in by itself (no Reset press)
 ctx.clearDemo_(); gas.PropertiesService.getScriptProperties().deleteProperty('demoSeeded');
 ctx.cache_().remove('hdr:' + Object.keys(ctx.TABS).map(n => ctx.TABS[n].length).join('.') + ':' + ctx.DEMO_VERSION);   // as after a deploy
-assert(ok('sync', { token: reg2 }).refs.filter(r => r.demo && r.mine).length === 2, 'examples seeded on first request and in My patients');
+assert(ok('sync', { token: reg2 }).refs.filter(r => r.demo && r.mine).length === 6, 'examples seeded on first request and in My patients');
 ok('setDemo', { token: owner, on: false });
 
 // New / Replied / Sent: who sent the last message, per viewer

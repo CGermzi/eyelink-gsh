@@ -548,7 +548,7 @@ function Thread({ d, id, t, setT, sync }) {
 
     <div class="msgs">
       ${[...t.msgs, ...pending.filter(m => m.refId === r.id)].map((m, i, all) => {
-        const isNew = x => t.myReadAt && x.ts > t.myReadAt && x.senderId !== d.me.id && x.kind !== 'staff';
+        const isNew = x => !!t.myReadAt && x.ts > t.myReadAt && x.senderId !== d.me.id && x.kind !== 'staff';
         const firstNew = isNew(m) && !all.slice(0, i).some(isNew);   // "New messages" line above the first one since I last looked
         return html`${firstNew && html`<div class="newline"><span>New messages</span></div>`}${bubble(m)}`;
       })}

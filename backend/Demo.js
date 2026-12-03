@@ -2,7 +2,7 @@
 // A consultant presses "Reset demo examples" on the On call page (demo mode on): old DEMO referrals are deleted and these are made fresh.
 // Every person, patient, ID number and phone number here is made up. Photos are in kit/ on the web app.
 
-var DEMO_VERSION = '2';   // bump when the examples change: the server swaps them in once by itself
+var DEMO_VERSION = '3';   // bump when the examples change: the server swaps them in once by itself
 
 var DEMO_PEOPLE = {
   nurse: { id: 'UDEMO01', name: 'Thandi', surname: 'Nkosi', profession: 'Nurse', institution: 'Hanover Park CHC', phone: '0210000101' },

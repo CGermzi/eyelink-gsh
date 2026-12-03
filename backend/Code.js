@@ -466,8 +466,7 @@ var AUTHED = {
   resetDemo: function (r, u) {
     consultantOnly_(u);
     if (!status_().demo) throw new Error('Turn demo mode on first');
-    var n = locked_(clearDemo_);
-    seedDemo_();
+    var n = locked_(function () { var k = clearDemo_(); seedDemo_(); return k; });
     PropertiesService.getScriptProperties().setProperty('demoSeeded', DEMO_VERSION);
     log_('reset demo examples', u, null, n + ' demo referrals replaced');
     bump_();
@@ -1071,7 +1070,10 @@ function schema_() {
   ensureHeaders_();
   // after a deploy with new demo examples: swap them in once, without anyone pressing Reset
   var p = PropertiesService.getScriptProperties();
-  if (p.getProperty('demo') === 'on' && p.getProperty('demoSeeded') !== DEMO_VERSION) { locked_(clearDemo_); seedDemo_(); p.setProperty('demoSeeded', DEMO_VERSION); bump_(); }
+  if (p.getProperty('demo') === 'on' && p.getProperty('demoSeeded') !== DEMO_VERSION) locked_(function () {
+    if (p.getProperty('demoSeeded') === DEMO_VERSION) return;   // another request did it while this one waited for the lock
+    clearDemo_(); seedDemo_(); p.setProperty('demoSeeded', DEMO_VERSION); bump_();
+  });
   c.put(k, '1', 21600);
 }
 

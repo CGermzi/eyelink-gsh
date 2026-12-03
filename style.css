@@ -144,8 +144,6 @@ dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margi
 .stats table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; } .stats th { text-align: left; color: var(--muted); font-weight: 600; }
 .stats th, .stats td { padding: 6px 4px; border-bottom: 1px solid var(--line); }
 .stats .card { overflow-x: auto; }
-.demo-bar { background: #fff3cd; color: #6b4e00; text-align: center; font-size: 12px; font-weight: 600; padding: 4px 8px; }
-.demo-tag { background: #fff3cd; color: #6b4e00; border-radius: 4px; font-size: 10px; padding: 1px 5px; vertical-align: middle; }
 .regcard { border-top: 1px solid var(--line); padding: 10px 0; } .regcard dl { font-size: 13px; margin: 6px 0 0; }
 .grade { display: inline-flex; align-items: center; justify-content: center; min-width: 30px; height: 30px; border-radius: 8px; font-weight: 700; color: #fff; }
 .grade.good { background: var(--green); } .grade.warn { background: #b26a00; } .grade.bad { background: var(--red); }

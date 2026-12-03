@@ -214,7 +214,6 @@ function Header({ d, hash }) {
       </a>
       <a href="#/me" class=${'me-btn' + (hash === '#/me' ? ' on' : '')} aria-label="My profile" title="My profile"><${Avatar} u=${d.me} size=${36} /></a>
     </div>
-    ${st.demo && html`<div class="demo-bar">DEMO MODE: anyone can send test referrals to all staff, at any hour</div>`}
     <nav>
       ${tab('', 'Referrals', d.refs.filter(r => r.unread).length)}
       ${staff && tab('#/oncall', 'On call')}
@@ -230,7 +229,7 @@ function Item({ r, onSwipe }) {
   const [dx, setDx] = useState(0), t0 = useRef(null);
   const link = html`<a class=${'item ' + r.triage + (isEsc(r) ? ' esc' : '') + (r.unread ? ' unread' : '')} href=${'#/r/' + r.id} style=${dx ? { transform: `translateX(${dx}px)`, transition: 'none' } : null}>
     <div class="grow">
-      <div class="row"><b>${r.patient}${r.demo ? html` <span class="demo-tag">DEMO</span>` : ''}</b><small class="muted">${fmt(r.lastMsgAt || r.created)}</small></div>
+      <div class="row"><b>${r.patient}</b><small class="muted">${fmt(r.lastMsgAt || r.created)}</small></div>
       <div class="muted ell">${r.sex ? r.sex[0] + ' ' + (r.age || '').replace(/ years.*/, 'y').replace(/ months/, 'mo') + ' · ' : ''}${r.reason}</div>
       <div class="row"><small>${isEsc(r) ? html`<b class="red-t">Unanswered ${Math.floor((Date.now() - r.created) / 60000)} min</b>` : STATUS_LABEL[r.status]}${r.assignee ? ' · ' + r.assignee.split(' (')[0] : ''}</small>
         ${r.unread ? html`<b class="st new">● New</b>` : r.lastFrom === 'them' ? html`<span class="st replied">↩ Replied</span>` : r.lastFrom === 'me' ? html`<span class="st sent">✓ Sent</span>` : ''}</div>
@@ -289,7 +288,7 @@ function List({ d, sync }) {
     const refs = d.refs.filter(r => r.archived === p.arch).sort(SORTS.triage);
     return html`<main>
       ${!d.status.online && html`<div class="alert">${withTel(d.status.message)}</div>`}
-      ${d.status.online || d.status.demo || draftOk
+      ${d.status.online || draftOk
         ? html`<a class="btn big" href="#/new">${draft && draft.startedAt ? 'Continue draft referral' : '+ New referral'}</a>`
         : html`<button class="btn big" disabled>Not accepting referrals</button>`}
       ${seg('arch', [[false, 'Active', unread(d.refs.filter(r => !r.archived))], [true, 'Archived']])}
@@ -311,7 +310,6 @@ function List({ d, sync }) {
   const waiting = d.refs.filter(r => STATUS_FILTERS.unreplied(r)).length;
 
   return html`<main>
-    ${d.status.demo && html`<a class="btn big" href="#/new">+ New demo referral</a>`}
     ${seg('tab', [['mine', 'My patients', unread(d.refs.filter(r => r.mine && !r.archived))], ['practice', 'Practice patients', waiting]])}
     <form class="search" onSubmit=${searchOld}>
       <input type="search" placeholder="Search name, ID, folder no., referrer…" value=${p.q} onInput=${e => { upd({ q: e.target.value }); setOlder(null); }} />
@@ -387,7 +385,7 @@ async function fileUrl(id) {
 }
 const forgetFiles = () => { try { caches.delete(FILES); localStorage.removeItem('last'); } catch (e) {} };   // on log out: no patient data left on the phone
 const APP_JS = (document.querySelector('script[src*="app.js"]') || {}).src || location.href;
-const kitUrl = k => new URL('kit/' + k + '.jpg', APP_JS).href;   // toolkit + demo pictures (kit/ folder)
+const kitUrl = k => new URL('kit/' + k + '.jpg', APP_JS).href;   // toolkit pictures (kit/ folder)
 function Att({ f }) {
   const [url, setUrl] = useState(f.kit ? kitUrl(f.kit) : fileCache.get(f.id));
   useEffect(() => {
@@ -631,7 +629,7 @@ function NewReferral({ d, sync }) {
 
   if (!data) return html`<main class="center muted">Loading…</main>`;
   const online = d.status.online, within = startedAt && Date.now() - startedAt < 864e5;
-  if (!online && !d.status.demo && !within) return html`<main><div class="alert">${withTel(d.status.message)}</div>
+  if (!online && !within) return html`<main><div class="alert">${withTel(d.status.message)}</div>
     ${startedAt && html`<p>Your draft is older than 24 hours and can't be sent while referrals are offline.</p>
       <button class="btn alt" onClick=${() => api('discardDraft').then(() => go(''))}>Discard draft</button>`}</main>`;
 
@@ -994,16 +992,17 @@ function OnCall({ d, sync }) {
       <h2>${st.online ? 'Receiving referrals' : 'Offline: referrals blocked'}</h2>
       <p>${st.oncall ? html`On call: <b>${st.oncall.name}</b> ${tel(st.oncall.phone)}` : 'Nobody is on call.'}</p>
       ${st.forced && html`<p>Forced offline by ${st.forced.by} at ${fmt(st.forced.at)}: <b>${st.forced.reason}</b></p>`}
-      ${!st.inHours && html`<p class="muted">Outside on-call hours (weekdays 08:00-16:00, excluding public holidays).</p>`}
     </div>
 
-    ${st.inHours && RECEIVERS.includes(me.role) && !st.oncall && html`<button class="btn big" disabled=${busy} onClick=${() => act('goOnCall')}>Go on call</button>`}
+    ${RECEIVERS.includes(me.role) && !st.oncall && html`<button class="btn big" disabled=${busy} onClick=${() => act('goOnCall')}>Go on call</button>`}
+    ${st.oncall && (isMe || cons) && html`<button class="btn big alt" disabled=${busy}
+      onClick=${() => confirm(isMe ? 'Go off call? Referrers cannot send referrals until someone goes on call again.' : 'Take ' + st.oncall.name + ' off call? Referrers cannot send referrals until someone goes on call again.') && act('goOffCall')}>
+      ${isMe ? 'Go off call' : 'Take ' + st.oncall.name.split(' (')[0] + ' off call'}</button>`}
 
-    ${st.inHours && (isMe || cons) && html`<form class="card" onSubmit=${form('handover')}>
-      <h3>${isMe ? 'Hand over (go off call)' : 'Put someone on call'}</h3>
+    ${(isMe || cons) && html`<form class="card" onSubmit=${form('handover')}>
+      <h3>${isMe ? 'Hand over to a colleague' : 'Put someone on call'}</h3>
       <select name="toId" required><option value="">Choose colleague…</option>${receivers.map(s => html`<option value=${s.id}>${s.name}</option>`)}</select>
       <button class="btn" disabled=${busy}>${isMe ? 'Hand over' : 'Set on call'}</button>
-      ${isMe && html`<small class="muted">During working hours you can only go off call by handing over to someone.</small>`}
     </form>`}
 
     ${(isMe || cons) && (st.forced
@@ -1014,14 +1013,7 @@ function OnCall({ d, sync }) {
           <button class="btn alt" disabled=${busy}>Force offline</button>
         </form>`)}
 
-    ${me.role === 'consultant' && html`<div class="card">
-      <h3>Demo mode (temporary)</h3>
-      <p><small>While on, <b>any account</b> (staff too) can send referrals at <b>any hour</b>, every staff account is notified, and any doctor can reply. Demo referrals are tagged DEMO and left out of the statistics.</small></p>
-      <button type="button" class=${'btn ' + (st.demo ? 'alt' : '')} disabled=${busy} onClick=${() => (!st.demo || confirm('Turn demo mode off and go live? All DEMO referrals and their chats are deleted.')) && act('setDemo', { on: !st.demo })}>${st.demo ? 'Turn demo mode off' : 'Turn demo mode on'}</button>
-      ${st.demo && html`<p><small>Worked examples to show people: a RED suspected retinal artery occlusion (accepted, with an @mention) and an ORANGE grinding injury (toolkit pictures, a hand over, still open so you can accept it live).</small></p>
-        <button type="button" class="btn alt" disabled=${busy} onClick=${() => confirm('Delete all DEMO referrals and make the two worked examples again?') && act('resetDemo')}>Reset demo examples</button>`}
-    </div>`}
-    <p class="muted"><small>Rostered doctors go on call automatically at 08:00 (Roster tab in the sheet). Everyone goes off call at 16:00, on weekends and on public holidays.</small></p>
+    <p class="muted"><small>You stay on call, day or night, until you go off call or hand over. While nobody is on call, referrers cannot send referrals. Rostered doctors (Roster tab in the sheet) go on call automatically on weekday mornings if nobody is on call yet.</small></p>
   </main>`;
 }
 

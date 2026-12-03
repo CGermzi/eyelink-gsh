@@ -6,7 +6,7 @@ var TABS = {
   Referrals: ['id', 'created', 'updated', 'triage', 'status', 'referrerId', 'referrer', 'referrerInstitution', 'referrerPhone',
     'patientName', 'patientSurname', 'idNumber', 'dob', 'sex', 'age', 'noIdReason', 'foreigner', 'docNumber', 'folderNumber', 'address', 'suburb', 'facility', 'occupation', 'patientPhone',
     'reason', 'vaRight', 'vaRightNote', 'vaLeft', 'vaLeftNote', 'clinicalSummary', 'questions', 'assigneeId', 'assignee', 'acceptedAt', 'apptDate', 'clinic', 'advice', 'firstResponseAt', 'escalatedAt',
-    'oncall', 'participants', 'firstResponder', 'demo', 'lastMsgAt', 'lastMsg', 'files', 'lastFromId', 'img1', 'img2', 'img3', 'img4'],
+    'oncall', 'participants', 'firstResponder', 'demo', 'lastMsgAt', 'lastMsg', 'files', 'lastFromId', 'img1', 'img2', 'img3', 'img4'],   // 'demo' is unused (demo mode removed 2026-12-03); kept so the sheet's columns don't shift
   Messages: ['id', 'referralId', 'ts', 'senderId', 'sender', 'kind', 'text', 'files', 'replyTo', 'mentions'],   // kind: msg | intervention | system | member (joined/left/handed over) | staff (staff = hidden from referrer)
   Reads: ['referralId', 'userId', 'readAt', 'archivedAt'],
   Sessions: ['tokenHash', 'userId', 'expires'],
@@ -19,7 +19,7 @@ var TABS = {
 var DATA_COLS = TABS.Referrals.indexOf('img1');   // referral columns before the in-cell images
 var RED_MS = 15 * 60 * 1000;
 var DEFAULT_SETTINGS = {
-  offline_message: 'GSH Ophthalmology is not receiving referrals right now (weekdays 08:00-16:00 only). For RED ophthalmic emergencies, phone the ophthalmology registrar on call via the GSH switchboard: 021 404 9111.',
+  offline_message: 'GSH Ophthalmology is not receiving referrals right now. For RED ophthalmic emergencies, phone the ophthalmology registrar on call via the GSH switchboard: 021 404 9111.',
   auto_reply: 'Thank you for your referral to GSH Ophthalmology. We handle high volumes while running a clinical service, so please bear with us.',
   app_url: '',
   extra_holidays: ''   // comma-separated yyyy-MM-dd, e.g. election days
@@ -45,7 +45,7 @@ function doPost(e) {
 }
 
 var PUBLIC = {
-  status: function () { var s = status_(); return { status: { online: s.online, inHours: s.inHours, message: s.message } }; },   // no names/phones before login
+  status: function () { var s = status_(); return { status: { online: s.online, message: s.message } }; },   // no names/phones before login
 
   // step 1 of sign-up: email a 6-digit code to prove the address works
   signupCode: function (r) {
@@ -198,7 +198,7 @@ var AUTHED = {
     var users = read_('Users'), byId = {};
     users.forEach(function (x) { byId[x.id] = x; });
     return {
-      refs: read_('Referrals', DATA_COLS).filter(function (x) { return x.demo !== 'yes'; }).map(function (x) {
+      refs: read_('Referrals', DATA_COLS).map(function (x) {
         return {
           created: x.created, triage: x.triage, status: x.status, sex: x.sex, dob: x.dob, institution: x.referrerInstitution, profession: (byId[x.referrerId] || {}).profession || '',
           facility: x.facility, suburb: x.suburb, reason: x.reason, oncall: x.oncall, assignee: x.assignee, firstResponseAt: x.firstResponseAt,
@@ -285,7 +285,7 @@ var AUTHED = {
     return locked_(function () {
       var d = find_('Drafts', 'userId', u.id);
       if (d) { set_('Drafts', d._row, { json: json, updated: new Date() }); return { startedAt: d.startedAt }; }
-      if (!status_().online && !status_().demo) throw new Error(status_().message);
+      if (!status_().online) throw new Error(status_().message);
       append_('Drafts', { userId: u.id, startedAt: new Date(), updated: new Date(), json: json });
       return { startedAt: Date.now() };
     });
@@ -296,7 +296,7 @@ var AUTHED = {
   // ----- referrals -----
   submitReferral: function (r, u) {
     var st = status_();
-    if (u.role !== 'referrer' && !st.demo) throw new Error('GSH Ophthalmology staff cannot send referrals in EyeLink');
+    if (u.role !== 'referrer') throw new Error('GSH Ophthalmology staff cannot send referrals in EyeLink');
     var d = r.data || {};
     if (!d.referrerConfirmed) bad_('Confirm that your details are correct', 'referrerConfirmed');
     need_(d, ['triage', 'patientName', 'patientSurname', 'folderNumber', 'patientPhone', 'address', 'suburb', 'occupation', 'reason', 'clinicalSummary', 'questions']);
@@ -321,7 +321,7 @@ var AUTHED = {
     var isImg = function (f) { return /^image\//.test(f.mime); };
     if (!(d.eyeR || []).some(isImg)) bad_('Add a close-up photo of the right eye', 'eyeR');
     if (!(d.eyeL || []).some(isImg)) bad_('Add a close-up photo of the left eye', 'eyeL');
-    if (!st.online && !st.demo) {
+    if (!st.online) {
       var dr = find_('Drafts', 'userId', u.id);
       if (!dr || Date.now() - dr.startedAt > 864e5) throw new Error(st.message);
     }
@@ -332,7 +332,7 @@ var AUTHED = {
     var row = {
       id: id, created: now, updated: now, triage: d.triage, status: 'sent',
       referrerId: u.id, referrer: displayName(u), referrerInstitution: u.institution, referrerPhone: u.phone,
-      oncall: st.oncall ? st.oncall.name : 'Nobody (offline)', participants: u.id, demo: st.demo ? 'yes' : '',
+      oncall: st.oncall ? st.oncall.name : 'Nobody (offline)', participants: u.id,
       patientName: clean_(d.patientName), patientSurname: clean_(d.patientSurname), idNumber: String(d.idNumber || '').replace(/\s/g, ''),
       dob: dob, sex: d.sex, age: ageOn(dob, now).text,
       noIdReason: clean_(d.idNumber ? '' : d.noIdReason), foreigner: d.idNumber ? '' : d.foreigner, docNumber: clean_(d.docNumber),
@@ -354,8 +354,8 @@ var AUTHED = {
     if (seen.length) addMsg_(row, null, 'staff', 'Same patient as ' + seen.length + ' earlier referral' + (seen.length > 1 ? 's' : '') + ': ' +
       seen.map(function (h) { return h.id + ' (' + Utilities.formatDate(new Date(h.created), 'Africa/Johannesburg', 'd MMM yyyy') + ')'; }).join(', ') + '. See Patient history in the details.');
     markRead_(id, u.id);
-    var to = st.demo ? staffIds_() : st.oncall ? [st.oncall.id] : [];   // demo: every staff account gets it
-    push_(to.filter(function (x) { return x !== u.id; }), (st.demo ? 'DEMO ' : '') + TRIAGE_INFO[d.triage].label + ' referral', row.reason, id, d.triage === 'red');
+    var to = st.oncall ? [st.oncall.id] : [];
+    push_(to.filter(function (x) { return x !== u.id; }), TRIAGE_INFO[d.triage].label + ' referral', row.reason, id, d.triage === 'red');
     bump_();
     return { id: id };
   },
@@ -441,47 +441,30 @@ var AUTHED = {
   goOnCall: function (r, u) {
     if (RECEIVERS.indexOf(u.role) < 0) throw new Error('Your role cannot go on call');
     var st = status_();
-    if (!st.inHours) throw new Error('On call only runs weekdays 08:00-16:00, excluding public holidays');
     if (st.oncall && st.oncall.id !== u.id) throw new Error(st.oncall.name + ' is on call. They need to hand over to you.');
     setOncall_(u, u, 'on call');
+    return { status: status_() };
+  },
+
+  // on call lasts until this: no clock turns it off. Nobody on call = referrals blocked.
+  goOffCall: function (r, u) {
+    onCallOrConsultant_(u);
+    var st = status_();
+    if (!st.oncall) return { status: st };
+    var p = PropertiesService.getScriptProperties();
+    p.deleteProperty('oncallId'); clearForced_();
+    log_('off call', u, st.oncall.name, '');
+    statusChanged_();
     return { status: status_() };
   },
 
   handover: function (r, u) {
     var st = status_();
     if (!(st.oncall && st.oncall.id === u.id) && u.role !== 'consultant') throw new Error('Only the person on call (or a consultant) can hand over');
-    if (!st.inHours) throw new Error('Outside on-call hours');
     var to = user_(r.toId);
     if (!to || to.status !== 'active' || RECEIVERS.indexOf(to.role) < 0) throw new Error('Pick an MO, registrar or consultant');
     setOncall_(to, u, 'handover');
     push_([to.id], 'You are now on call', displayName(u) + ' handed GSH Ophthalmology referrals over to you', '');
-    return { status: status_() };
-  },
-
-  // delete every DEMO referral and make the two worked examples in Demo.js again
-  resetDemo: function (r, u) {
-    consultantOnly_(u);
-    if (!status_().demo) throw new Error('Turn demo mode on first');
-    var n = locked_(function () { var k = clearDemo_(); seedDemo_(); return k; });
-    PropertiesService.getScriptProperties().setProperty('demoSeeded', DEMO_VERSION);
-    log_('reset demo examples', u, null, n + ' demo referrals replaced');
-    bump_();
-    return { ok: true };
-  },
-
-  setDemo: function (r, u) {   // temporary: lets any account send referrals to all staff, at any hour
-    consultantOnly_(u);
-    var p = PropertiesService.getScriptProperties();
-    var n = 0;
-    if (r.on) p.setProperty('demo', 'on');
-    else {   // going live: the made-up examples go too (they come back if demo mode is switched on again)
-      p.deleteProperty('demo');
-      n = locked_(clearDemo_);
-      p.deleteProperty('demoSeeded');
-    }
-    log_(r.on ? 'demo mode on' : 'demo mode off', u, null, r.on ? '' : n + ' demo referrals deleted');
-    statusChanged_();
-    bump_();
     return { status: status_() };
   },
 
@@ -582,23 +565,22 @@ function thread_(id, u, opening, peek) {
   // ticks only count reads by participants/on-call, so non-participant (anonymous) reads are recorded harmlessly
   if (!peek) markRead_(id, u.id, ref.lastMsgAt || ref.created, mine);
 
-  var demo = st.demo && ref.demo === 'yes';   // demo referrals: any doctor can reply and give an outcome
   var canMsg = u.role === 'referrer' ? ref.referrerId === u.id   // staff added to the chat (techs and clerks too) can message
-    : u.role === 'consultant' || isPart || (RECEIVERS.indexOf(u.role) >= 0 && (demo || (isOncall && ref.status === 'sent')));
+    : u.role === 'consultant' || isPart || (RECEIVERS.indexOf(u.role) >= 0 && isOncall && ref.status === 'sent');
   var detail = strip_(ref);
   detail.files = JSON.parse(ref.files || '[]');
   if (ref.assigneeId) { var a = user_(ref.assigneeId); detail.assigneePhone = a && a.phone; }
   return {
     ref: detail, msgs: msgs, myReadAt: mine ? +mine.readAt || 0 : 0,   // for the "New messages" line
     members: parts.map(function (id) {
-      var x = user_(id), m = x ? null : msgs.filter(function (m) { return m.senderId === id; })[0];   // demo people have no account
+      var x = user_(id), m = x ? null : msgs.filter(function (m) { return m.senderId === id; })[0];   // fallback for a deleted account
       return { id: id, name: x ? displayName(x) : id === ref.referrerId ? ref.referrer : m ? m.sender : 'Unknown', role: x ? x.role : '' };
     }),
     history: u.role === 'referrer' ? [] : history_(ref),   // the same patient's other referrals: GSH staff only
     can: {
       message: canMsg,
       intervene: u.role === 'consultant' && !isPart,
-      outcome: RECEIVERS.indexOf(u.role) >= 0 && (isPart || isOncall || demo || u.role === 'consultant')
+      outcome: RECEIVERS.indexOf(u.role) >= 0 && (isPart || isOncall || u.role === 'consultant')
     }
   };
 }
@@ -709,7 +691,7 @@ function summary_(x, rd, uid) {
     idNumber: String(x.idNumber), folderNumber: String(x.folderNumber), reason: x.reason, referrer: x.referrer, referrerInstitution: x.referrerInstitution,
     assignee: x.assignee, assigneeId: x.assigneeId, oncall: x.oncall, firstResponseAt: x.firstResponseAt, lastMsgAt: x.lastMsgAt, lastMsg: x.lastMsg,
     lastFrom: !x.lastFromId ? '' : x.lastFromId === uid ? 'me' : 'them',   // '' = auto-reply or older rows
-    sex: x.sex, age: x.age, demo: x.demo === 'yes', mine: mine_(x, uid) || x.demo === 'yes', unread: !!x.lastMsgAt && x.lastMsgAt > (rd.readAt || 0) && x.lastFromId !== uid,   // my own message is never 'new' to me
+    sex: x.sex, age: x.age, mine: mine_(x, uid), unread: !!x.lastMsgAt && x.lastMsgAt > (rd.readAt || 0) && x.lastFromId !== uid,   // my own message is never 'new' to me
     archived: !!rd.archivedAt && rd.archivedAt >= (x.lastMsgAt || x.created)
   };
 }
@@ -774,12 +756,11 @@ function status_() {
   var c = cache_(), j = c.get('status');
   if (j) return JSON.parse(j);
   var p = PropertiesService.getScriptProperties().getProperties();
-  var hours = inHours(new Date(), setting_('extra_holidays'));
-  var oc = hours && p.oncallId ? user_(p.oncallId) : null;
+  var oc = p.oncallId ? user_(p.oncallId) : null;
   var forced = p.forcedReason ? { reason: p.forcedReason, by: p.forcedBy, at: +p.forcedAt } : null;
-  var online = !!(hours && oc && !forced);
+  var online = !!(oc && !forced);
   var s = {
-    online: online, inHours: hours, forced: forced, demo: p.demo === 'on',
+    online: online, forced: forced,
     oncall: oc ? { id: oc.id, name: displayName(oc), phone: oc.phone } : null,
     message: online ? '' : (forced ? 'Referrals are paused: ' + forced.reason + '. ' : '') + setting_('offline_message')
   };
@@ -805,7 +786,7 @@ function onCallOrConsultant_(u) {
   if (u.role !== 'consultant' && !(st.oncall && st.oncall.id === u.id)) throw new Error('Only the person on call or a consultant can do this');
 }
 
-// Time trigger (every 5 min): end-of-day auto off, roster, red escalation.
+// Time trigger (every 5 min): roster, red escalation. (No auto off: on call lasts until someone goes off call.)
 // first 4 photos of new referrals go into their Sheet row as in-cell thumbnails (Drive's own thumbnail; originals stay in the private Drive folder)
 function thumbs_() {
   var p = PropertiesService.getScriptProperties();
@@ -828,12 +809,6 @@ function thumbs_() {
 function tick() {
   thumbs_();
   var p = PropertiesService.getScriptProperties(), now = new Date(), hours = inHours(now, setting_('extra_holidays')), today = ymd(now);
-  if (!hours && (p.getProperty('oncallId') || p.getProperty('forcedReason'))) {
-    p.deleteProperty('oncallId');
-    clearForced_();
-    log_('auto off', null, null, 'Outside on-call hours');
-    statusChanged_();
-  }
   if (hours && p.getProperty('rosterDay') !== today) {
     p.setProperty('rosterDay', today);
     var r = read_('Roster').filter(function (x) { return (typeof x.date === 'number' ? ymd(new Date(x.date)) : String(x.date).slice(0, 10)) === today; })[0];
@@ -986,10 +961,6 @@ function pub_(u) {
   return { id: u.id, name: displayName(u), first: u.name, surname: u.surname, role: u.role, email: u.email, phone: u.phone, institution: u.institution, profession: u.profession, hpcsa: u.hpcsa, degree: u.degree, about: u.about, photo: u.photo };
 }
 
-function staffIds_() {
-  return read_('Users').filter(function (x) { return x.status === 'active' && x.role !== 'referrer'; }).map(function (x) { return x.id; });
-}
-
 function consultants_() {
   return read_('Users').filter(function (x) { return x.role === 'consultant' && x.status === 'active'; }).map(function (x) { return x.id; });
 }
@@ -1110,22 +1081,9 @@ function normEmail_(e) { e = String(e || '').trim().toLowerCase(); return /^[^@\
 // ---------- schema: keep header rows in step with TABS ----------
 
 function schema_() {
-  var c = cache_(), k = 'hdr:' + Object.keys(TABS).map(function (n) { return TABS[n].length; }).join('.') + ':' + DEMO_VERSION;
+  var c = cache_(), k = 'hdr:' + Object.keys(TABS).map(function (n) { return TABS[n].length; }).join('.');
   if (c.get(k)) return;
   ensureHeaders_();
-  // after a deploy with new demo examples: swap them in once, without anyone pressing Reset
-  var p = PropertiesService.getScriptProperties();
-  // one-off go-live (owner asked 2026-12-03): demo mode off, its made-up referrals erased. Runs once; demo can be switched on again later.
-  if (p.getProperty('demo') === 'on' && !p.getProperty('wentLive')) locked_(function () {
-    if (p.getProperty('wentLive')) return;
-    p.deleteProperty('demo'); p.deleteProperty('demoSeeded'); p.setProperty('wentLive', String(Date.now()));
-    log_('demo mode off', null, null, clearDemo_() + ' demo referrals deleted (go-live)');
-    statusChanged_();
-  });
-  if (p.getProperty('demo') === 'on' && p.getProperty('demoSeeded') !== DEMO_VERSION) locked_(function () {
-    if (p.getProperty('demoSeeded') === DEMO_VERSION) return;   // another request did it while this one waited for the lock
-    clearDemo_(); seedDemo_(); p.setProperty('demoSeeded', DEMO_VERSION); bump_();
-  });
   c.put(k, '1', 21600);
 }
 

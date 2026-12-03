@@ -17,7 +17,7 @@ const gas = makeGAS({
 });
 const ctx = { ...gas, console: { ...console, error() {} }, Date: FakeDate, JSON, Math };
 vm.createContext(ctx);
-for (const f of ['backend/shared.js', 'backend/Code.js', 'backend/Demo.js']) vm.runInContext(fs.readFileSync(path.join(__dirname, '..', f), 'utf8'), ctx);
+for (const f of ['backend/shared.js', 'backend/Code.js']) vm.runInContext(fs.readFileSync(path.join(__dirname, '..', f), 'utf8'), ctx);
 
 const post = (action, data = {}) => JSON.parse(ctx.doPost({ postData: { contents: JSON.stringify({ action, ...data }) } }).body);
 // sign-ups fetch their emailed code first, like a real user would (pass code: null to skip)
@@ -36,7 +36,6 @@ const rows = n => ctx.read_(n);
 const statusNow = () => ok('sync', { token: owner }).status;
 
 gas.PropertiesService.getScriptProperties().setProperty('OWNER_EMAIL', 'owner@example.com');
-gas.PropertiesService.getScriptProperties().setProperty('wentLive', '1');   // go-live step already done; tested on its own at the end
 ctx.setup();
 gas.sheets.Reads.rows[0] = ['referralId', 'userId', 'readAt'];
 gas.sheets.Log.rows[0] = ['ts', 'action'];
@@ -74,7 +73,7 @@ assert.strictEqual(rows('Users')[0].phone, '+27820000001', 'phone kept as text')
 
 // --- offline: nobody on call ---
 let st = statusNow();
-assert(!st.online && st.inHours && /021 404 9111/.test(st.message));
+assert(!st.online && /021 404 9111/.test(st.message));
 fails('saveDraft', { token: opt, data: { patientName: 'A' } }, /not receiving/);
 fails('submitReferral', { token: opt, data: {} }, /Confirm that your details/);
 fails('submitReferral', { token: opt, data: { referrerConfirmed: true } }, /Missing/);
@@ -181,24 +180,16 @@ assert.strictEqual(ok('search', { token: opt, q: 'patient' }).refs.length, 1);
 // first responder recorded for registrar stats
 assert(/Consultant|Registrar/.test(rows('Referrals')[0].firstResponder), 'first responder saved');
 
-// demo mode: any account can send to all staff at any hour; any doctor can reply; kept out of stats
+// on call has no hours: still on at night until someone goes off call; nobody on call = referrals blocked
 const nightAt = clock.now;
 at('2026-12-01T23:30:00');
+assert(statusNow().online, 'still on call at 23:30: no clock turns it off');
+ok('goOffCall', { token: reg });
+assert(!statusNow().online && !statusNow().oncall, 'off call = offline');
 fails('submitReferral', { token: mo, data: { ...base, eyeR: [], eyeL: [] } }, /staff cannot send/);
-fails('setDemo', { token: reg, on: true }, /Consultants only/);
-ok('setDemo', { token: owner, on: true });
-assert(statusNow().demo && !statusNow().online, 'demo on while offline');
-const moFile = ok('uploadFile', { token: mo, name: 'r.jpg', mime: 'image/jpeg', data: Buffer.from('m').toString('base64') }).file;
-ok('saveDraft', { token: mo, data: {} });
-const demoId = ok('submitReferral', { token: mo, data: { ...base, eyeR: [moFile], eyeL: [moFile] } }).id;
-assert.strictEqual(rows('Referrals').find(x => x.id === demoId).demo, 'yes');
-const regDemo = ok('open', { token: reg, id: demoId });
-assert(regDemo.can.message && regDemo.can.outcome, 'any doctor can reply to a demo referral');
-ok('sendMessage', { token: reg, id: demoId, text: 'Demo reply' });
-assert(!ok('stats', { token: owner }).refs.some(x => x.reason === base.reason && x.oncall && /offline/.test(x.oncall)), 'demo referral not in stats');
-ok('setDemo', { token: owner, on: false });
-assert(!statusNow().demo);
 fails('saveDraft', { token: opt, data: { patientName: 'x' } }, /not receiving/);
+ok('goOnCall', { token: reg });
+assert(statusNow().online, 'on call again at night');
 clock.now = nightAt; ctx.cache_().remove('status');
 
 // involvement, archive, on-call recorded, stats
@@ -218,7 +209,7 @@ ok('archive', { token: reg, id: refId, on: false });
 assert(!ok('sync', { token: reg }).refs.find(x => x.id === refId).archived, 'unarchive');
 fails('stats', { token: reg }, /Consultants only/);
 const st1 = ok('stats', { token: owner });
-assert.strictEqual(st1.refs.length, 1, 'demo referral excluded');
+assert.strictEqual(st1.refs.length, 1);
 assert(st1.refs[0].firstResponder, 'stats carry the first responder');
 assert(st1.refs[0].firstResponseAt && st1.refs[0].profession === 'Optometrist' && /Registrar/.test(st1.refs[0].oncall));
 assert(!('patientName' in st1.refs[0]) && !('idNumber' in st1.refs[0]), 'no patient identifiers in stats');
@@ -238,13 +229,17 @@ ok('resumeOnline', { token: owner });
 assert(statusNow().online);
 assert(rows('Log').some(l => l.action === 'force offline' && l.reason === 'Theatre emergency'), 'logged');
 
-// draft started 15:55 may still be sent after 16:00 (within 24 h), not after
+// 16:00 no longer ends on call; only going off call does. A draft started before that may still be sent (within 24 h)
 at('2026-12-01T15:55:00');
 ok('saveDraft', { token: opt, data: { patientName: 'Late' } });
 at('2026-12-01T16:05:00');
 ctx.tick();
+assert(statusNow().online && /Officer/.test(statusNow().oncall.name), 'no auto off at 16:00');
+fails('goOffCall', { token: reg }, /Only the person/);
+ok('goOffCall', { token: mo });
 st = statusNow();
-assert(!st.online && !st.oncall, 'auto off at 16:00');
+assert(!st.online && !st.oncall, 'went off call');
+assert(rows('Log').some(l => l.action === 'off call'), 'off call logged');
 const late = { ...base, triage: 'green', patientName: 'Late', reason: 'Cataract', files: [] };
 assert(ok('submitReferral', { token: opt, data: late }).id, 'within 24h of draft start');
 at('2026-12-01T17:00:00');
@@ -256,7 +251,9 @@ at('2026-12-02T08:02:00');
 ctx.tick();
 assert(/Registrar/.test(statusNow().oncall.name), 'rostered on call at 08:00');
 at('2026-12-05T10:00:00');
-assert(!statusNow().online, 'Saturday offline');
+assert(statusNow().online, 'still on call on Saturday until someone goes off call');
+ok('goOffCall', { token: owner });
+assert(!statusNow().online, 'a consultant can take someone off call');
 
 // password reset by emailed code
 ok('requestReset', { email: 'optom@example.com' });
@@ -360,36 +357,13 @@ th = ok('sendMessage', { token: optTok, id: refId, text: '@Mo hello', mentions: 
 assert.strictEqual(th.msgs.at(-1).mentions, moId, 'referrer cannot mention someone outside the chat');
 
 // same patient referred again: staff see the earlier referral; the new referrer does not
-ok('setDemo', { token: owner, on: true });
+if (!statusNow().oncall) ok('goOnCall', { token: owner });
 const again = ok('submitReferral', { token: optTok, data: { ...base, patientName: 'Same', reason: 'Second problem' } }).id;
 const staffView = ok('open', { token: owner, id: again });
 assert(staffView.history.some(h => h.id === refId), 'earlier referral in patient history');
 assert(staffView.msgs.some(m => m.kind === 'staff' && /Same patient as/.test(m.text)), 'staff note about the earlier referral');
 const refView = ok('open', { token: optTok, id: again });
 assert(!refView.history.length && !refView.msgs.some(m => /Same patient/.test(m.text)), 'referrer sees neither');
-
-// demo examples: old DEMO referrals replaced by the two worked examples
-fails('resetDemo', { token: reg2 }, /Consultants only/);
-ok('resetDemo', { token: owner });
-const demos = rows('Referrals').filter(x => x.demo === 'yes').map(x => x.id).sort();
-assert.deepStrictEqual(demos, ['RDEMO1', 'RDEMO2', 'RDEMO3', 'RDEMO4', 'RDEMO5', 'RDEMO6']);
-assert(!rows('Messages').some(m => m.referralId === again), 'old demo chat deleted');
-const d2 = ok('open', { token: reg2, id: 'RDEMO2' });
-assert(d2.members.some(m => /Casper G/.test(m.name)) && d2.ref.assignee === 'Casper G (Consultant)' && d2.can.message, 'demo referral comes to the owner');
-assert(ok('open', { token: owner, id: 'RDEMO1' }).msgs.some(m => m.senderId === ownerId && /Lindiwe/.test(m.text)), 'owner wrote the replies');
-assert(d2.msgs.find(m => m.replyTo).replyTo === d2.msgs[3].id, 'demo reply points at the photo request');
-ok('resetDemo', { token: owner });
-assert.strictEqual(rows('Referrals').filter(x => x.demo === 'yes').length, 6, 'reset twice: still six');
-// a deploy with new examples swaps them in by itself (no Reset press)
-ctx.clearDemo_(); gas.PropertiesService.getScriptProperties().deleteProperty('demoSeeded');
-ctx.cache_().remove('hdr:' + Object.keys(ctx.TABS).map(n => ctx.TABS[n].length).join('.') + ':' + ctx.DEMO_VERSION);   // as after a deploy
-assert(ok('sync', { token: reg2 }).refs.filter(r => r.demo && r.mine).length === 6, 'examples seeded on first request and in My patients');
-const realBefore = rows('Referrals').filter(x => x.demo !== 'yes').length;
-ok('setDemo', { token: owner, on: false });
-// going live: every DEMO referral, chat and read mark is gone, real referrals stay, lists refresh at once
-assert(!rows('Referrals').some(x => x.demo === 'yes') && !rows('Messages').some(m => /^RDEMO/.test(m.referralId)) && !rows('Reads').some(m => /^RDEMO/.test(m.referralId)), 'demo data erased');
-assert.strictEqual(rows('Referrals').length, realBefore, 'real referrals kept');
-assert(!ok('sync', { token: reg2 }).refs.some(r => r.demo), 'synced list has no demo referrals');
 
 // New / Replied / Sent: who sent the last message, per viewer
 clock.now += 60e3;
@@ -414,18 +388,6 @@ ok('archive', { token: optTok, id: refId, on: false });
 clock.now += 20 * 864e5; ctx.cache_().remove('s:' + ctx.sha_(owner));
 ok('sync', { token: owner });
 assert(rows('Sessions').find(x => x.tokenHash === ctx.sha_(owner)).expires > clock.now + 24 * 864e5, 'session renewed');
-// one-off go-live: first request after the deploy turns demo off and erases the demo referrals, once only
-{
-  const P = gas.PropertiesService.getScriptProperties(), hdr = () => ctx.cache_().remove('hdr:' + Object.keys(ctx.TABS).map(n => ctx.TABS[n].length).join('.') + ':' + ctx.DEMO_VERSION);
-  ok('setDemo', { token: owner, on: true }); P.deleteProperty('wentLive'); P.deleteProperty('demoSeeded'); ctx.seedDemo_();
-  const real = rows('Referrals').filter(x => x.demo !== 'yes').length;
-  hdr(); const s = ok('sync', { token: owner });
-  assert(!s.status.demo && !s.refs.some(r => r.demo) && !rows('Referrals').some(x => x.demo === 'yes') && !rows('Messages').some(m => /^RDEMO/.test(m.referralId)), 'went live');
-  assert.strictEqual(rows('Referrals').length, real, 'real referrals kept');
-  ok('setDemo', { token: owner, on: true }); hdr(); ok('sync', { token: owner });
-  assert(ok('sync', { token: owner }).status.demo, 'demo can be switched on again afterwards');
-  ok('setDemo', { token: owner, on: false });
-}
 clock.now += 26 * 864e5; ctx.cache_().remove('s:' + ctx.sha_(owner));
 fails('sync', { token: owner }, /AUTH/);   // 26 days unused: logged out
 

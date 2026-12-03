@@ -17,7 +17,7 @@ Referral app for Groote Schuur Hospital Ophthalmology. A mobile web app, with a 
 `Referrals` (one row per referral), `Messages`, `Users`, `Log` (on-call changes, force-offline reasons, non-participant views), `Roster`, `Settings`, plus internal `Reads`, `Drafts`, `Sessions`.
 Build stats in **new tabs** that reference `Referrals`. Don't insert, reorder or rename columns in the app's tabs. To get Excel: File > Download > .xlsx.
 
-- **Roster**: one row per day: `date` (yyyy-mm-dd) and the doctor's login `email`. They go on call automatically at 08:00.
+- **Roster**: one row per day: `date` (yyyy-mm-dd) and the doctor's login `email`. They go on call automatically on weekday mornings if nobody is on call yet.
 - **Drainage** comes live from CapeRefer (`cgermzi.github.io/drainage-referral`): suburb suggestions as you type, the referral path is shown and saved in the `facility` column, and there's a warning if the area doesn't drain to Groote Schuur. Fix drainage in CapeRefer and EyeLink picks it up.
 - **Settings**: `offline_message`, `auto_reply`, `app_url` (your GitHub Pages URL ending in `/`), `extra_holidays` (comma-separated yyyy-mm-dd).
 
@@ -46,7 +46,7 @@ Paste the new code, then Deploy > Manage deployments > ✏ > Version: **New vers
 
 ## Rules the app enforces
 
-- On call: one person at a time, weekdays 08:00–16:00, never on weekends or SA public holidays. At 16:00 everyone goes off call automatically. During hours you can only go off call by handing over to someone. The person on call or a consultant can force referrals offline with a reason, and it's logged.
+- On call: one person at a time, at any hour. You stay on call until you go off call or hand over; nothing turns you off automatically. While nobody is on call, referrers cannot send referrals. The person on call or a consultant can force referrals offline with a reason, and it's logged.
 - Offline: referrers can't start a referral. A draft started while online can still be sent for 24 h.
 - A RED referral with no reply after 15 min moves to the top, flashes, and re-alerts the on-call doctor every 15 min.
 - MO/registrar: see and search everything, but only message or act on referrals they're involved in. Viewing someone else's referral posts a "viewed by" note in that chat (staff only).

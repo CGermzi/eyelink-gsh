@@ -468,6 +468,7 @@ var AUTHED = {
     if (!status_().demo) throw new Error('Turn demo mode on first');
     var n = locked_(clearDemo_);
     seedDemo_();
+    PropertiesService.getScriptProperties().setProperty('demoSeeded', DEMO_VERSION);
     log_('reset demo examples', u, null, n + ' demo referrals replaced');
     bump_();
     return { ok: true };
@@ -701,7 +702,7 @@ function summary_(x, rd, uid) {
     id: x.id, created: x.created, triage: x.triage, status: x.status, patient: x.patientName + ' ' + x.patientSurname,
     idNumber: String(x.idNumber), folderNumber: String(x.folderNumber), reason: x.reason, referrer: x.referrer, referrerInstitution: x.referrerInstitution,
     assignee: x.assignee, assigneeId: x.assigneeId, oncall: x.oncall, firstResponseAt: x.firstResponseAt, lastMsgAt: x.lastMsgAt, lastMsg: x.lastMsg,
-    sex: x.sex, age: x.age, demo: x.demo === 'yes', mine: mine_(x, uid), unread: !!x.lastMsgAt && x.lastMsgAt > (rd.readAt || 0),
+    sex: x.sex, age: x.age, demo: x.demo === 'yes', mine: mine_(x, uid) || x.demo === 'yes', unread: !!x.lastMsgAt && x.lastMsgAt > (rd.readAt || 0),
     archived: !!rd.archivedAt && rd.archivedAt >= (x.lastMsgAt || x.created)
   };
 }
@@ -1065,9 +1066,12 @@ function normEmail_(e) { e = String(e || '').trim().toLowerCase(); return /^[^@\
 // ---------- schema: keep header rows in step with TABS ----------
 
 function schema_() {
-  var c = cache_(), k = 'hdr:' + Object.keys(TABS).map(function (n) { return TABS[n].length; }).join('.');
+  var c = cache_(), k = 'hdr:' + Object.keys(TABS).map(function (n) { return TABS[n].length; }).join('.') + ':' + DEMO_VERSION;
   if (c.get(k)) return;
   ensureHeaders_();
+  // after a deploy with new demo examples: swap them in once, without anyone pressing Reset
+  var p = PropertiesService.getScriptProperties();
+  if (p.getProperty('demo') === 'on' && p.getProperty('demoSeeded') !== DEMO_VERSION) { locked_(clearDemo_); seedDemo_(); p.setProperty('demoSeeded', DEMO_VERSION); bump_(); }
   c.put(k, '1', 21600);
 }
 

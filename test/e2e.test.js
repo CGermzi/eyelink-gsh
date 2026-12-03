@@ -375,6 +375,10 @@ assert(d2.members.some(m => /Nomsa Khumalo/.test(m.name)) && d2.can.message && d
 assert(d2.msgs.find(m => m.replyTo).replyTo === d2.msgs[3].id, 'demo reply points at the photo request');
 ok('resetDemo', { token: owner });
 assert.strictEqual(rows('Referrals').filter(x => x.demo === 'yes').length, 2, 'reset twice: still two');
+// a deploy with new examples swaps them in by itself (no Reset press)
+ctx.clearDemo_(); gas.PropertiesService.getScriptProperties().deleteProperty('demoSeeded');
+ctx.cache_().remove('hdr:' + Object.keys(ctx.TABS).map(n => ctx.TABS[n].length).join('.') + ':' + ctx.DEMO_VERSION);   // as after a deploy
+assert(ok('sync', { token: reg2 }).refs.filter(r => r.demo && r.mine).length === 2, 'examples seeded on first request and in My patients');
 ok('setDemo', { token: owner, on: false });
 
 // sessions slide: still logged in after 20 days, and the expiry moves forward on use

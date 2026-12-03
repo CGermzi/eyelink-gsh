@@ -412,4 +412,16 @@ assert(rows('Sessions').find(x => x.tokenHash === ctx.sha_(owner)).expires > clo
 clock.now += 26 * 864e5; ctx.cache_().remove('s:' + ctx.sha_(owner));
 fails('sync', { token: owner }, /AUTH/);   // 26 days unused: logged out
 
+// push: a device Firebase reports as gone (404) is forgotten; the working one stays
+{
+  const P = gas.PropertiesService.getScriptProperties(), U = gas.UrlFetchApp, keep = U.fetchAll;
+  const rt = ok('login', { email: 'reg@example.com', password: 'password3' }).token, me = ok('sync', { token: rt }).me.id;
+  ok('registerPush', { token: rt, pushToken: 'dead' }); ok('registerPush', { token: rt, pushToken: 'live' });
+  P.setProperty('FCM_SERVICE_ACCOUNT', JSON.stringify({ project_id: 'p', client_email: 'x', private_key: 'k' })); ctx.cache_().put('fcm', 'tok', 3000);
+  U.fetchAll = reqs => reqs.map(q => ({ getResponseCode: () => JSON.parse(q.payload).message.token === 'dead' ? 404 : 200, getContentText: () => '' }));
+  const t = ok('testPush', { token: rt });
+  assert(t.configured && t.ok >= 1, 'test push reached the live device');
+  assert.deepStrictEqual(JSON.parse(rows('Users').find(x => x.id === me).pushTokens).filter(x => x === 'dead' || x === 'live'), ['live'], 'dead device forgotten');
+  U.fetchAll = keep; P.deleteProperty('FCM_SERVICE_ACCOUNT');
+}
 console.log('e2e passed');

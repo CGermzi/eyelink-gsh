@@ -886,8 +886,8 @@ function push_(userIds, title, body, refId, urgent) {
   if (!userIds.length) return [];
   try {
     sa = JSON.parse(sa);
-    var tokens = [];
-    userIds.forEach(function (id) { var u = user_(id); if (u) tokens = tokens.concat(JSON.parse(u.pushTokens || '[]')); });
+    var tokens = [], owner = {};
+    userIds.forEach(function (id) { var u = user_(id); if (u) JSON.parse(u.pushTokens || '[]').forEach(function (t) { tokens.push(t); owner[t] = u; }); });
     if (!tokens.length) return [];
     var base = setting_('app_url') || '', access = fcmAccess_(sa), link = base + (refId ? '#/r/' + refId : '');
     return UrlFetchApp.fetchAll(tokens.map(function (t) {
@@ -900,13 +900,22 @@ function push_(userIds, title, body, refId, urgent) {
           fcm_options: link ? { link: link } : undefined
         } } })
       };
-    })).map(function (x) {   // HTTP status per device; failures go to the Log tab (once per 10 min) so they can be diagnosed
+    })).map(function (x, i) {   // HTTP status per device; failures go to the Log tab (once per 10 min) so they can be diagnosed
       var code = x.getResponseCode ? x.getResponseCode() : 200;
-      if (code !== 200) noteOnce_('push failed', code + ' ' + String(x.getContentText ? x.getContentText() : '').slice(0, 250));
+      if (code === 404) dropToken_(owner[tokens[i]], tokens[i]);   // that browser/phone is no longer registered: forget it
+      else if (code !== 200) noteOnce_('push failed', code + ' ' + String(x.getContentText ? x.getContentText() : '').slice(0, 250));
       return code;
     });
-    // ponytail: dead tokens are never pruned; at most 5 per user so harmless
   } catch (e) { noteOnce_('push failed', String(e.message || e).slice(0, 250)); return [String(e.message || e)]; }
+}
+
+function dropToken_(u, t) {
+  locked_(function () {
+    var fresh = find_('Users', 'id', u.id);
+    if (!fresh) return;
+    set_('Users', fresh._row, { pushTokens: JSON.stringify(JSON.parse(fresh.pushTokens || '[]').filter(function (x) { return x !== t; })) });
+    cache_().remove('u:' + u.id);
+  });
 }
 
 function noteOnce_(action, reason) {   // a Log row at most every 10 min per action

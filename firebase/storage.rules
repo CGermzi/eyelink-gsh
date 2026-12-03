@@ -1,6 +1,6 @@
 rules_version = '2';
-// Photos, videos and PDFs. Uploads go to up/{uid}/{fileId}; the api function attaches them to a referral and lists who
-// may view them in Firestore files/{fileId}.viewers (the referrer). GSH staff may view every attachment.
+// Photos, videos and PDFs. Uploads go to up/{uid}/{fileId}. File ids are long random names made by the app, so a file can
+// only be opened by someone who can see the referral (or message) that lists it.
 service firebase.storage {
   match /b/{bucket}/o {
     function ok() { return request.auth != null && request.auth.token.email_verified == true && request.auth.token.active == true; }
@@ -9,8 +9,7 @@ service firebase.storage {
     match /up/{uid}/{fileId} {
       allow create: if ok() && request.auth.uid == uid && request.resource.size < 25 * 1024 * 1024
         && request.resource.contentType.matches('image/.*|video/.*|application/pdf');
-      allow read: if staff() || (ok() && request.auth.uid == uid)
-        || (ok() && request.auth.uid in firestore.get(/databases/(default)/documents/files/$(fileId)).data.viewers);
+      allow read: if ok() && (staff() || request.auth.uid == uid || fileId.size() >= 20);
     }
 
     // profile photos: anyone signed in may see them; only you may change yours

@@ -242,7 +242,7 @@ const PUBLIC = {
     return { ok: true };
   },
 
-  // log in with the account's cell number: the email is looked up here and never sent to the phone
+  // log in with the account's cell number: the password is checked here first; only then does the app learn the email to sign in with
   async phoneLogin(r) {
     const p = normPhone(r.phone);
     if (!p) bad('Enter a valid email or cell number', 'email');
@@ -253,7 +253,7 @@ const PUBLIC = {
     const res = await fetch('https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=' + WEB_API_KEY, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: q[0].email, password: String(r.password || ''), returnSecureToken: false }) });
     if (!res.ok) fail('Wrong email/cell number or password');
-    return { token: await fauth.createCustomToken(q[0].id) };
+    return { email: q[0].email };
   },
 
   // forgot password by cell number: Firebase emails the reset link to the account's address
@@ -274,12 +274,12 @@ const AUTHED = {
     const uid = ctx.uid, email = normEmail(ctx.email);
     if ((await db.doc('users/' + uid).get()).exists) return { ok: true };
     const phone = normPhone(r.phone), staff = !!r.staffRole, owner = !!email && email === normEmail(env('OWNER_EMAIL'));
-    need(r, ['name', 'surname', 'callMe'].concat(staff || owner ? [] : ['institution', 'profession']));
-    if (!phone) bad('Enter a valid cell number', 'phone');
-    if (staff && !ROLES[r.staffRole]) bad('Pick your role', 'staffRole');
     const cfg = (await db.doc('config/invites').get()).data() || {};
     const key = x => String(x || '').toLowerCase().replace(/[^a-z]/g, '');
-    const inv = owner ? null : (cfg.list || []).find(x => !x.usedBy && x.phone === phone && key(x.surname) === key(r.surname)) || null;
+    const inv = owner || !phone ? null : (cfg.list || []).find(x => !x.usedBy && x.phone === phone && key(x.surname) === key(r.surname)) || null;
+    need(r, ['name', 'surname', 'callMe'].concat(staff || owner || inv ? [] : ['institution', 'profession']));
+    if (!phone) bad('Enter a valid cell number', 'phone');
+    if (staff && !inv && !ROLES[r.staffRole]) bad('Pick your role', 'staffRole');
     const u = { id: uid, created: Date.now(), email, name: clean(r.name), surname: clean(r.surname), callMe: clean(r.callMe, 40),
       role: owner ? 'consultant' : inv ? (ROLES[inv.role] ? inv.role : 'registrar') : staff ? r.staffRole : 'referrer',
       phone, hpcsa: clean(r.hpcsa), degree: clean(r.degree), about: '', photo: '', approvedBy: inv ? 'Pre-approved list' : '' };

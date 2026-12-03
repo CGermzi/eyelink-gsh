@@ -228,8 +228,7 @@ function Header({ d, hash }) {
 
 function Item({ r, onSwipe }) {
   const [dx, setDx] = useState(0), t0 = useRef(null);
-  const link = html`<a class=${'item' + (isEsc(r) ? ' esc' : '') + (r.unread ? ' unread' : '')} href=${'#/r/' + r.id} style=${dx ? { transform: `translateX(${dx}px)`, transition: 'none' } : null}>
-    <i class=${'dot ' + r.triage}></i>
+  const link = html`<a class=${'item ' + r.triage + (isEsc(r) ? ' esc' : '') + (r.unread ? ' unread' : '')} href=${'#/r/' + r.id} style=${dx ? { transform: `translateX(${dx}px)`, transition: 'none' } : null}>
     <div class="grow">
       <div class="row"><b>${r.patient}${r.demo ? html` <span class="demo-tag">DEMO</span>` : ''}</b><small class="muted">${fmt(r.lastMsgAt || r.created)}</small></div>
       <div class="muted ell">${r.sex ? r.sex[0] + ' ' + (r.age || '').replace(/ years.*/, 'y').replace(/ months/, 'mo') + ' · ' : ''}${r.reason}</div>

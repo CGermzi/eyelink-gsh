@@ -2,7 +2,7 @@
 // A consultant presses "Reset demo examples" on the On call page (demo mode on): old DEMO referrals are deleted and these are made fresh.
 // Every person, patient, ID number and phone number here is made up. Photos are in kit/ on the web app.
 
-var DEMO_VERSION = '3';   // bump when the examples change: the server swaps them in once by itself
+var DEMO_VERSION = '4';   // bump when the examples change: the server swaps them in once by itself
 
 var DEMO_PEOPLE = {
   nurse: { id: 'UDEMO01', name: 'Thandi', surname: 'Nkosi', profession: 'Nurse', institution: 'Hanover Park CHC', phone: '0210000101' },
@@ -80,6 +80,7 @@ function seedDemo_() {
     ref.created = new Date(c.created);
     ref.updated = ref.lastMsgAt = new Date(c.created + last[0] * 60e3);
     ref.lastMsg = last[2].slice(0, 80);
+    ref.lastFromId = last[1] ? last[1].id : '';
     ref.firstResponseAt = new Date(c.created + c.msgs[1][0] * 60e3);
     ref.referrerId = by.id; ref.referrer = displayName(by); ref.referrerInstitution = by.institution; ref.referrerPhone = by.phone;
     ref.age = ageOn(ref.dob, ref.created).text;

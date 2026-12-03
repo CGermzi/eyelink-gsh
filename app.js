@@ -20,7 +20,7 @@ async function api(action, data = {}) {
       await new Promise(ok => setTimeout(ok, 1500));
     }
   }
-  if (j.error === 'AUTH') { localStorage.removeItem('token'); location.hash = ''; location.reload(); }
+  if (j.error === 'AUTH') { forgetFiles(); localStorage.removeItem('token'); location.hash = ''; location.reload(); }
   if (j.error) throw Object.assign(new Error(j.error), { field: j.field });
   return j;
 }
@@ -110,6 +110,7 @@ function App() {
   return html`<${Main} />`;
 }
 
+const threads = new Map();   // last copy of each referral opened this visit: shown instantly next time, then refreshed
 function Main() {
   const hash = useHash();
   const [d, setD] = useState(null);
@@ -138,9 +139,20 @@ function Main() {
   }, []);
 
   useEffect(() => {
-    setThread(null);
-    if (openId) api('open', { id: openId }).then(setThread).catch(e => { alert(e.message); go(''); });
+    setThread(openId && threads.get(openId) || null);
+    if (!openId) return;
+    setD(x => x && { ...x, refs: x.refs.map(r => r.id === openId && r.unread ? { ...r, unread: false } : r) });   // seen: the New icon goes at once
+    api('open', { id: openId }).then(t => { if (open.current === openId) setThread(t); else threads.set(openId, t); })
+      .catch(e => { if (open.current === openId) { alert(e.message); go(''); } });
   }, [openId]);
+  useEffect(() => { if (thread) threads.set(thread.ref.id, thread); }, [thread]);
+
+  // unread count on the home-screen icon (iPhone home-screen app with notifications allowed, Android, desktop)
+  useEffect(() => {
+    if (!d || !navigator.setAppBadge) return;
+    const n = d.refs.filter(r => r.unread && !r.archived && (r.mine || d.me.role === 'referrer')).length;
+    (n ? navigator.setAppBadge(n) : navigator.clearAppBadge()).catch(() => {});
+  }, [d]);
 
   // in-app alerts: new referral for the on-call doctor, new unread messages, red unanswered every 15 min
   useEffect(() => {
@@ -169,7 +181,7 @@ function Main() {
 
   if (!d) return html`<div class="center muted">Loading EyeLink…</div>`;
   const props = { d, sync };
-  const page = openId ? html`<${Thread} ...${props} t=${thread} setT=${setThread} />`
+  const page = openId ? html`<${Thread} ...${props} id=${openId} t=${thread && thread.ref.id === openId ? thread : threads.get(openId) || null} setT=${setThread} />`
     : hash === '#/new' ? html`<${NewReferral} ...${props} />`
     : hash === '#/oncall' ? html`<${OnCall} ...${props} />`
     : hash === '#/approvals' ? html`<${Approvals} ...${props} />`
@@ -204,13 +216,13 @@ function Header({ d, hash }) {
 
 function Item({ r, onSwipe }) {
   const [dx, setDx] = useState(0), t0 = useRef(null);
-  const link = html`<a class=${'item' + (isEsc(r) ? ' esc' : '')} href=${'#/r/' + r.id} style=${dx ? { transform: `translateX(${dx}px)`, transition: 'none' } : null}>
+  const link = html`<a class=${'item' + (isEsc(r) ? ' esc' : '') + (r.unread ? ' unread' : '')} href=${'#/r/' + r.id} style=${dx ? { transform: `translateX(${dx}px)`, transition: 'none' } : null}>
     <i class=${'dot ' + r.triage}></i>
     <div class="grow">
       <div class="row"><b>${r.patient}${r.demo ? html` <span class="demo-tag">DEMO</span>` : ''}</b><small class="muted">${fmt(r.lastMsgAt || r.created)}</small></div>
       <div class="muted ell">${r.sex ? r.sex[0] + ' ' + (r.age || '').replace(/ years.*/, 'y').replace(/ months/, 'mo') + ' · ' : ''}${r.reason}</div>
       <div class="row"><small>${isEsc(r) ? html`<b class="red-t">Unanswered ${Math.floor((Date.now() - r.created) / 60000)} min</b>` : STATUS_LABEL[r.status]}${r.assignee ? ' · ' + r.assignee.split(' (')[0] : ''}</small>
-        ${r.unread && html`<b class="badge">new</b>`}</div>
+        ${r.unread ? html`<b class="st new">● New</b>` : r.lastFrom === 'them' ? html`<span class="st replied">↩ Replied</span>` : r.lastFrom === 'me' ? html`<span class="st sent">✓ Sent</span>` : ''}</div>
       <small class="muted ell">${r.lastMsg || r.referrer}</small>
     </div>
   </a>`;
@@ -346,19 +358,30 @@ function Viewer() {
   </div>`;
 }
 
-const fileCache = new Map();
+const fileCache = new Map(), FILES = 'eyelink-files';
+async function fileUrl(id) {
+  if (fileCache.has(id)) return fileCache.get(id);
+  const key = location.origin + '/__file/' + id;
+  let res = null;
+  try { res = await (await caches.open(FILES)).match(key); } catch (e) {}
+  if (!res) {
+    const r = await api('getFile', { id }), bin = atob(r.data), a = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
+    res = new Response(new Blob([a], { type: r.mime }));
+    try { await (await caches.open(FILES)).put(key, res.clone()); } catch (e) {}
+  }
+  const u = URL.createObjectURL(await res.blob());
+  fileCache.set(id, u);
+  return u;
+}
+const forgetFiles = () => { try { caches.delete(FILES); } catch (e) {} };   // on log out: no patient photos left on the phone
 const APP_JS = (document.querySelector('script[src*="app.js"]') || {}).src || location.href;
 const kitUrl = k => new URL('kit/' + k + '.jpg', APP_JS).href;   // toolkit + demo pictures (kit/ folder)
 function Att({ f }) {
   const [url, setUrl] = useState(f.kit ? kitUrl(f.kit) : fileCache.get(f.id));
   useEffect(() => {
     if (url) return;
-    api('getFile', { id: f.id }).then(r => {
-      const bin = atob(r.data), a = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
-      const u = URL.createObjectURL(new Blob([a], { type: r.mime }));
-      fileCache.set(f.id, u); setUrl(u);
-    }).catch(() => setUrl('error'));
+    fileUrl(f.id).then(setUrl).catch(() => setUrl('error'));
   }, [f.id]);
   if (!url) return html`<span class="att muted">Loading ${f.name}…</span>`;
   if (url === 'error') return html`<span class="att muted">Can't open ${f.name}</span>`;
@@ -405,14 +428,22 @@ const TICK = { pending: html`<span class="tick" title="Sending">🕓</span>`, se
   delivered: html`<span class="tick" title="Delivered">✓✓</span>`, read: html`<span class="tick read" title="Read">✓✓</span>` };
 const jump = id => { const el = document.getElementById('m-' + id); if (el) { el.scrollIntoView({ block: 'center', behavior: 'smooth' }); el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 1200); } };
 
-function Thread({ d, t, setT, sync }) {
+function Thread({ d, id, t, setT, sync }) {
   const [text, setText] = useState(''), [files, setFiles] = useState([]), [busy, setBusy] = useState(''), [panel, setPanel] = useState('');
   const [reply, setReply] = useState(null), [pending, setPending] = useState([]);   // pending: my messages on their way to the server
   const [ment, setMent] = useState([]), [sug, setSug] = useState(null), [kit, setKit] = useState(false);   // @mentions picked, suggestions shown, toolkit open
   const end = useRef(), box = useRef();
   useEffect(() => { end.current && end.current.scrollIntoView(); }, [t && t.msgs.length, pending.length]);
   useEffect(() => setReply(null), [t && t.ref.id]);
-  if (!t) return html`<main class="center muted">Loading referral…</main>`;
+  if (!t) {   // first open this visit: what the list already knows, straight away
+    const s = d.refs.find(x => x.id === id);
+    return html`<main class="thread">
+      <div class="thead"><a href="#" class="back">‹</a>${s && html`<i class=${'dot ' + s.triage}></i>
+        <div class="grow"><b>${s.patient}</b><br /><small>${TRIAGE_INFO[s.triage].label} · ${STATUS_LABEL[s.status]} · ${s.id}</small></div>`}</div>
+      ${s && html`<div class="card"><b>${s.reason}</b><br /><small class="muted">${s.referrer}, ${s.referrerInstitution}</small></div>`}
+      <p class="center muted">Loading chat…</p>
+    </main>`;
+  }
   const r = t.ref, staff = d.me.role !== 'referrer';
   const fresh = res => setT(x => !x || x.ref.id === res.ref.id ? res : x);   // ignore answers for a chat you've left
   const act = async (label, fn) => { if (busy) return; setBusy(label); try { fresh(await fn()); } catch (e) { alert(e.message); } setBusy(''); };
@@ -460,6 +491,22 @@ function Thread({ d, t, setT, sync }) {
   const attach = async e => { setBusy('Uploading…'); try { setFiles([...files, ...await uploadAll(e.target.files)]); } catch (err) { alert(err.message); } setBusy(''); e.target.value = ''; };
   const outcome = e => { e.preventDefault(); const f = Object.fromEntries(new FormData(e.target)); act('Saving…', async () => { const res = await api(panel, { id: r.id, ...f }); setPanel(''); return res; }); };
 
+  const bubble = m => {
+    if (m.kind === 'system' || m.kind === 'staff' || m.kind === 'member') return html`<div id=${'m-' + m.id} class=${'sys' + (m.kind === 'staff' ? ' staff' : '')}>
+      <span class="pre">${m.text}</span><small>${who(m)} · ${fmt(m.ts)}</small></div>`;
+    const q = m.replyTo && byId[m.replyTo], tmp = m.id.startsWith('tmp');
+    return html`<div id=${'m-' + m.id} class=${'msg ' + (m.senderId === d.me.id ? 'me' : 'them') + (m.kind === 'intervention' ? ' interv' : '') + (m.tick === 'failed' ? ' failed' : '')}>
+      <small class="who">${who(m)}${m.kind === 'intervention' ? ' · consultant intervention' : ''}</small>
+      ${q && html`<button type="button" class="quote" onClick=${() => jump(q.id)}><b>${who(q)}</b><span class="ell">${q.text || '📎 Attachment'}</span></button>`}
+      ${m.text && html`<div class="pre">${hl(m.text)}</div>`}
+      ${m.files.map(f => html`<${Att} f=${f} />`)}
+      <small class="time">
+        ${t.can.message && !tmp && html`<button type="button" class="link reply" onClick=${() => { setReply(m); box.current && box.current.focus(); }}>↩ Reply</button>`}
+        ${fmt(m.ts)} ${m.tick && TICK[m.tick]}</small>
+      ${m.tick === 'failed' && html`<button type="button" class="link red-t" onClick=${() => retry(m)} title=${m.err}>⚠ Not sent. Tap to try again</button>`}
+    </div>`;
+  };
+
   return html`<main class="thread">
     <div class="thead">
       <a href="#" class="back">‹</a>
@@ -500,20 +547,10 @@ function Thread({ d, t, setT, sync }) {
     </details>
 
     <div class="msgs">
-      ${[...t.msgs, ...pending.filter(m => m.refId === r.id)].map(m => {
-        if (m.kind === 'system' || m.kind === 'staff' || m.kind === 'member') return html`<div id=${'m-' + m.id} class=${'sys' + (m.kind === 'staff' ? ' staff' : '')}>
-          <span class="pre">${m.text}</span><small>${who(m)} · ${fmt(m.ts)}</small></div>`;
-        const q = m.replyTo && byId[m.replyTo], tmp = m.id.startsWith('tmp');
-        return html`<div id=${'m-' + m.id} class=${'msg ' + (m.senderId === d.me.id ? 'me' : 'them') + (m.kind === 'intervention' ? ' interv' : '') + (m.tick === 'failed' ? ' failed' : '')}>
-          <small class="who">${who(m)}${m.kind === 'intervention' ? ' · consultant intervention' : ''}</small>
-          ${q && html`<button type="button" class="quote" onClick=${() => jump(q.id)}><b>${who(q)}</b><span class="ell">${q.text || '📎 Attachment'}</span></button>`}
-          ${m.text && html`<div class="pre">${hl(m.text)}</div>`}
-          ${m.files.map(f => html`<${Att} f=${f} />`)}
-          <small class="time">
-            ${t.can.message && !tmp && html`<button type="button" class="link reply" onClick=${() => { setReply(m); box.current && box.current.focus(); }}>↩ Reply</button>`}
-            ${fmt(m.ts)} ${m.tick && TICK[m.tick]}</small>
-          ${m.tick === 'failed' && html`<button type="button" class="link red-t" onClick=${() => retry(m)} title=${m.err}>⚠ Not sent. Tap to try again</button>`}
-        </div>`;
+      ${[...t.msgs, ...pending.filter(m => m.refId === r.id)].map((m, i, all) => {
+        const isNew = x => t.myReadAt && x.ts > t.myReadAt && x.senderId !== d.me.id && x.kind !== 'staff';
+        const firstNew = isNew(m) && !all.slice(0, i).some(isNew);   // "New messages" line above the first one since I last looked
+        return html`${firstNew && html`<div class="newline"><span>New messages</span></div>`}${bubble(m)}`;
       })}
       <div ref=${end}></div>
     </div>
@@ -1246,7 +1283,7 @@ async function squarePhoto(file) {
 function Me({ d, sync }) {
   const u = d.me, [edit, setEdit] = useState(false), [busy, setBusy] = useState('');
   if (edit) return html`<main><${ProfileForm} me=${u} onCancel=${() => setEdit(false)} onDone=${async () => { await sync(true); setEdit(false); }} /></main>`;
-  const logout = async () => { try { await api('logout'); } catch (e) {} localStorage.removeItem('token'); location.hash = ''; location.reload(); };
+  const logout = async () => { try { await api('logout'); } catch (e) {} forgetFiles(); localStorage.removeItem('token'); location.hash = ''; location.reload(); };
   const photo = async e => {
     const f = e.target.files[0]; e.target.value = '';
     if (!f) return;

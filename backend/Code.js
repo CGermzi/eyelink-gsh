@@ -6,7 +6,7 @@ var TABS = {
   Referrals: ['id', 'created', 'updated', 'triage', 'status', 'referrerId', 'referrer', 'referrerInstitution', 'referrerPhone',
     'patientName', 'patientSurname', 'idNumber', 'dob', 'sex', 'age', 'noIdReason', 'foreigner', 'docNumber', 'folderNumber', 'address', 'suburb', 'facility', 'occupation', 'patientPhone',
     'reason', 'vaRight', 'vaRightNote', 'vaLeft', 'vaLeftNote', 'clinicalSummary', 'questions', 'assigneeId', 'assignee', 'acceptedAt', 'apptDate', 'clinic', 'advice', 'firstResponseAt', 'escalatedAt',
-    'oncall', 'participants', 'firstResponder', 'demo', 'lastMsgAt', 'lastMsg', 'files', 'img1', 'img2', 'img3', 'img4'],
+    'oncall', 'participants', 'firstResponder', 'demo', 'lastMsgAt', 'lastMsg', 'files', 'lastFromId', 'img1', 'img2', 'img3', 'img4'],
   Messages: ['id', 'referralId', 'ts', 'senderId', 'sender', 'kind', 'text', 'files', 'replyTo', 'mentions'],   // kind: msg | intervention | system | member (joined/left/handed over) | staff (staff = hidden from referrer)
   Reads: ['referralId', 'userId', 'readAt', 'archivedAt'],
   Sessions: ['tokenHash', 'userId', 'expires'],
@@ -182,7 +182,7 @@ var AUTHED = {
     var ref = find_('Referrals', 'id', r.id);
     if (!ref || !canView_(u, ref)) throw new Error('Referral not found');
     locked_(function () {
-      var row = read_('Reads').filter(function (x) { return x.referralId === r.id && x.userId === u.id; })[0], at = r.on ? new Date() : '';
+      var row = myRead_(r.id, u.id), at = r.on ? new Date() : '';
       if (row) set_('Reads', row._row, { archivedAt: at });
       else append_('Reads', { referralId: r.id, userId: u.id, readAt: new Date(), archivedAt: at });
     });
@@ -570,14 +570,14 @@ function thread_(id, u, opening) {
 
   // ticks on my messages: read = a participant (or the on-call doctor) opened the chat after it; delivered = their app synced after it
   var others = parts.concat(ref.status === 'sent' && st.oncall ? [st.oncall.id] : []).filter(function (x) { return x !== u.id; });
-  var lastRead = 0;
-  read_('Reads').forEach(function (x) { if (x.referralId === id && others.indexOf(x.userId) >= 0) lastRead = Math.max(lastRead, x.readAt); });
+  var lastRead = 0, reads = where_('Reads', 'referralId', id), mine = null;
+  reads.forEach(function (x) { if (others.indexOf(x.userId) >= 0) lastRead = Math.max(lastRead, x.readAt); if (x.userId === u.id) mine = x; });
   var seen = cache_().getAll(others.map(function (o) { return 'seen:' + o; }));
   var lastSeen = Math.max.apply(null, [0].concat(Object.keys(seen).map(function (k) { return +seen[k]; })));
   msgs.forEach(function (m) { if (m.senderId === u.id) m.tick = m.ts <= lastRead ? 'read' : m.ts <= lastSeen ? 'delivered' : 'sent'; });
 
   // ticks only count reads by participants/on-call, so non-participant (anonymous) reads are recorded harmlessly
-  markRead_(id, u.id, ref.lastMsgAt || ref.created);
+  markRead_(id, u.id, ref.lastMsgAt || ref.created, mine);
 
   var demo = st.demo && ref.demo === 'yes';   // demo referrals: any doctor can reply and give an outcome
   var canMsg = u.role === 'referrer' ? ref.referrerId === u.id   // staff added to the chat (techs and clerks too) can message
@@ -586,7 +586,7 @@ function thread_(id, u, opening) {
   detail.files = JSON.parse(ref.files || '[]');
   if (ref.assigneeId) { var a = user_(ref.assigneeId); detail.assigneePhone = a && a.phone; }
   return {
-    ref: detail, msgs: msgs,
+    ref: detail, msgs: msgs, myReadAt: mine ? +mine.readAt || 0 : 0,   // for the "New messages" line
     members: parts.map(function (id) {
       var x = user_(id), m = x ? null : msgs.filter(function (m) { return m.senderId === id; })[0];   // demo people have no account
       return { id: id, name: x ? displayName(x) : id === ref.referrerId ? ref.referrer : m ? m.sender : 'Unknown', role: x ? x.role : '' };
@@ -657,7 +657,7 @@ function addMsg_(ref, u, kind, text, files, replyTo, mentions) {
     sender: u ? displayName(u) : 'GSH Ophthalmology', kind: kind, text: text || '', files: JSON.stringify(files || []), replyTo: replyTo || '', mentions: mentions.join(',')
   });
   if (kind === 'staff') return;
-  var patch = { updated: now, lastMsgAt: now, lastMsg: (text || 'Attachment').slice(0, 80) };
+  var patch = { updated: now, lastMsgAt: now, lastMsg: (text || 'Attachment').slice(0, 80), lastFromId: u ? u.id : '' };
   if (kind === 'member') { set_('Referrals', ref._row, patch); return; }   // members_ already saved the list and sends its own notice
   if (u && u.role !== 'referrer' && !ref.firstResponseAt) { patch.firstResponseAt = now; patch.firstResponder = displayName(u); }
   var ps = String(ref.participants || '').split(',').filter(String);
@@ -681,18 +681,22 @@ function outcome_(ref, u, patch, text) {
   bump_();
 }
 
-function msgs_(id) {
-  var s = sh_('Messages'), lr = s.getLastRow(), h = TABS.Messages;
-  if (lr < 2) return [];
-  var rows = s.getRange(2, 2, lr - 1, 1).createTextFinder(id).matchEntireCell(true).findAll().map(function (c) { return c.getRow(); });
+// rows of a tab whose column `col` equals val: TextFinder, then one read of the block between the first and last hit
+function where_(tab, col, val) {
+  var s = sh_(tab), lr = s.getLastRow(), h = TABS[tab], c = h.indexOf(col);
+  if (lr < 2 || !val) return [];
+  var rows = s.getRange(2, c + 1, lr - 1, 1).createTextFinder(String(val)).matchEntireCell(true).findAll().map(function (x) { return x.getRow(); });
   if (!rows.length) return [];
   var a = Math.min.apply(null, rows), b = Math.max.apply(null, rows);
-  return s.getRange(a, 1, b - a + 1, h.length).getValues().filter(function (r) { return r[1] === id; }).map(function (r) {
-    var m = {};
-    h.forEach(function (k, j) { m[k] = r[j] instanceof Date ? r[j].getTime() : r[j]; });
-    m.files = JSON.parse(m.files || '[]');
-    return m;
-  });
+  return s.getRange(a, 1, b - a + 1, h.length).getValues().map(function (r, i) {
+    var o = { _row: a + i };
+    h.forEach(function (k, j) { o[k] = r[j] instanceof Date ? r[j].getTime() : r[j]; });
+    return o;
+  }).filter(function (o) { return o[col] === val; });
+}
+
+function msgs_(id) {
+  return where_('Messages', 'referralId', id).map(function (m) { delete m._row; m.files = JSON.parse(m.files || '[]'); return m; });
 }
 
 function summary_(x, rd, uid) {
@@ -701,7 +705,8 @@ function summary_(x, rd, uid) {
     id: x.id, created: x.created, triage: x.triage, status: x.status, patient: x.patientName + ' ' + x.patientSurname,
     idNumber: String(x.idNumber), folderNumber: String(x.folderNumber), reason: x.reason, referrer: x.referrer, referrerInstitution: x.referrerInstitution,
     assignee: x.assignee, assigneeId: x.assigneeId, oncall: x.oncall, firstResponseAt: x.firstResponseAt, lastMsgAt: x.lastMsgAt, lastMsg: x.lastMsg,
-    sex: x.sex, age: x.age, demo: x.demo === 'yes', mine: mine_(x, uid) || x.demo === 'yes', unread: !!x.lastMsgAt && x.lastMsgAt > (rd.readAt || 0),
+    lastFrom: !x.lastFromId ? '' : x.lastFromId === uid ? 'me' : 'them',   // '' = auto-reply or older rows
+    sex: x.sex, age: x.age, demo: x.demo === 'yes', mine: mine_(x, uid) || x.demo === 'yes', unread: !!x.lastMsgAt && x.lastMsgAt > (rd.readAt || 0) && x.lastFromId !== uid,   // my own message is never 'new' to me
     archived: !!rd.archivedAt && rd.archivedAt >= (x.lastMsgAt || x.created)
   };
 }
@@ -716,14 +721,17 @@ function myReads_(uid) {
   return out;
 }
 
-function markRead_(refId, uid, upTo) {   // upTo given: skip the write if already read past it
-  var now = Date.now();
-  var mine = function () { return read_('Reads').filter(function (x) { return x.referralId === refId && x.userId === uid; })[0]; };
-  if (upTo && (mine() || {}).readAt >= upTo) return;
+function myRead_(refId, uid) { return where_('Reads', 'referralId', refId).filter(function (x) { return x.userId === uid; })[0] || null; }
+
+// upTo given: skip the write if already read past it. row: my Reads row if the caller already looked it up (null = none)
+function markRead_(refId, uid, upTo, row) {
+  if (row === undefined) row = myRead_(refId, uid);
+  if (upTo && row && row.readAt >= upTo) return;
+  if (row) return set_('Reads', row._row, { readAt: new Date() });
   locked_(function () {
-    var row = mine();
-    if (row) set_('Reads', row._row, { readAt: new Date(now) });
-    else append_('Reads', { referralId: refId, userId: uid, readAt: new Date(now) });
+    var r = myRead_(refId, uid);   // checked again inside the lock so two taps don't add two rows
+    if (r) set_('Reads', r._row, { readAt: new Date() });
+    else append_('Reads', { referralId: refId, userId: uid, readAt: new Date() });
   });
 }
 

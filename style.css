@@ -175,3 +175,8 @@ img.att { cursor: zoom-in; } .example { background: none; border: 0; padding: 0;
 .viewer.zoom .vimg { display: block; overflow: auto; } .viewer.zoom .vimg img { max-width: none; max-height: none; width: 250%; cursor: zoom-out; }
 .vnav { position: absolute; top: 50%; transform: translateY(-50%); background: rgba(0,0,0,.45); color: #fff; border: 0; font-size: 40px; width: 48px; height: 72px; border-radius: 10px; }
 .vnav.prev { left: 6px; } .vnav.next { right: 6px; }
+.st { font-size: 12px; font-weight: 600; white-space: nowrap; } .st.new { color: #fff; background: var(--blue); border-radius: 99px; padding: 2px 8px; }
+.st.replied { color: var(--green); } .st.sent { color: var(--muted); font-weight: 400; }
+.item.unread { border-left: 4px solid var(--blue); } .item.unread b { font-weight: 800; }
+.newline { display: flex; align-items: center; gap: 8px; color: var(--blue); font-size: 12px; font-weight: 600; margin: 6px 0; }
+.newline::before, .newline::after { content: ''; flex: 1; border-top: 1px solid var(--blue); }

@@ -382,6 +382,15 @@ ctx.cache_().remove('hdr:' + Object.keys(ctx.TABS).map(n => ctx.TABS[n].length).
 assert(ok('sync', { token: reg2 }).refs.filter(r => r.demo && r.mine).length === 2, 'examples seeded on first request and in My patients');
 ok('setDemo', { token: owner, on: false });
 
+// New / Replied / Sent: who sent the last message, per viewer
+clock.now += 60e3;
+ok('sendMessage', { token: owner, id: refId, text: 'Last word from GSH' });
+assert.strictEqual(ok('sync', { token: owner }).refs.find(r => r.id === refId).lastFrom, 'me');
+const optRef = ok('sync', { token: optTok }).refs.find(r => r.id === refId);
+assert(optRef.lastFrom === 'them' && optRef.unread, 'referrer sees a new reply from GSH ' + JSON.stringify(optRef));
+const reopened = ok('open', { token: optTok, id: refId });
+assert(reopened.myReadAt > 0 && !ok('sync', { token: optTok }).refs.find(r => r.id === refId).unread, 'opening marks it read');
+
 // sessions slide: still logged in after 20 days, and the expiry moves forward on use
 clock.now += 20 * 864e5; ctx.cache_().remove('s:' + ctx.sha_(owner));
 ok('sync', { token: owner });

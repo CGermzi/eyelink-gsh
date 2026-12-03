@@ -24,6 +24,13 @@ var TRIAGE_INFO = {
 
 var ROLES = { consultant: 'Consultant', registrar: 'Registrar', mo: 'Medical Officer', tech: 'Ophthalmic Technician', clerk: 'Clerk' };
 var RECEIVERS = ['consultant', 'registrar', 'mo'];   // can be on call
+// Toolkit pictures GSH staff can send in a chat (images in kit/ on the web app)
+var KIT = {
+  photo: { name: 'Example eye photo', caption: 'This is the kind of eye photo we need: close up and sharp, the eye filling the picture, lids open, lit from the side with no glare over the pupil. One photo per eye.' },
+  speculum: { name: 'Paper-clip speculum', caption: 'To hold the lids open for a photo or exam: bend two paper clips into these shapes, hook one under the upper lid and one under the lower lid, and hold them against the brow and cheek. Never press on the eye, and do NOT use them if an open globe is possible.' },
+  shield: { name: 'Eye shield for open globe', caption: 'Suspected open globe: cover the eye with a rigid shield that rests on the bony rim around the eye (a cut-down paper cup works). Do NOT use a pressure patch or press on the eye. No eye drops or ointment. Keep the patient nil by mouth and send them to GSH Eye Casualty urgently.' }
+};
+
 var PROFESSIONS = ['Ophthalmologist', 'Optometrist', 'Ophthalmology Registrar', 'Medical Officer', 'General Practitioner', 'Nurse', 'Other'];
 
 // Visual acuity, always out of 6. "Cannot assess" needs a reason.

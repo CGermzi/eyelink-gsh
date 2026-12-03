@@ -17,7 +17,7 @@ const gas = makeGAS({
 });
 const ctx = { ...gas, console: { ...console, error() {} }, Date: FakeDate, JSON, Math };
 vm.createContext(ctx);
-for (const f of ['backend/shared.js', 'backend/Code.js']) vm.runInContext(fs.readFileSync(path.join(__dirname, '..', f), 'utf8'), ctx);
+for (const f of ['backend/shared.js', 'backend/Code.js', 'backend/Demo.js']) vm.runInContext(fs.readFileSync(path.join(__dirname, '..', f), 'utf8'), ctx);
 
 const post = (action, data = {}) => JSON.parse(ctx.doPost({ postData: { contents: JSON.stringify({ action, ...data }) } }).body);
 // sign-ups fetch their emailed code first, like a real user would (pass code: null to skip)
@@ -339,6 +339,43 @@ th = ok('leave', { token: reg2, id: refId });
 assert(!inChat(th, regId) && /left the chat/.test(th.msgs.at(-1).text));
 assert(!ok('sync', { token: reg2 }).refs.find(r => r.id === refId).mine, 'gone from My patients after leaving');
 assert(ok('open', { token: optTok, id: refId }).msgs.some(m => /left the chat/.test(m.text)), 'referrer sees who joined and left');
+
+// toolkit pictures: staff only
+let km = ok('sendMessage', { token: mo2, id: refId, text: ctx.KIT.shield.caption, kit: 'shield' }).msgs.at(-1);
+assert.deepStrictEqual(km.files, [{ kit: 'shield', name: 'Eye shield for open globe', mime: 'image/jpeg' }]);
+assert.deepStrictEqual(ok('sendMessage', { token: optTok, id: refId, text: 'hi', kit: 'shield' }).msgs.at(-1).files, [], 'referrers cannot send toolkit pictures');
+
+// @mentions: staff can pull in any staff member; referrers can only mention people already in the chat
+assert(!inChat(ok('open', { token: mo2, id: refId }), regId));
+th = ok('sendMessage', { token: mo2, id: refId, text: '@Reg Istrar please look', mentions: [regId, 'nobody'] });
+assert.strictEqual(th.msgs.at(-1).mentions, regId);
+assert(/added Reg Istrar .* to the chat/.test(th.msgs.at(-2).text) && inChat(th, regId), 'mentioned staff member joins the chat');
+const ownerId = ok('sync', { token: owner }).me.id;
+ok('leave', { token: reg2, id: refId });
+th = ok('sendMessage', { token: optTok, id: refId, text: '@Mo hello', mentions: [regId, moId] });
+assert.strictEqual(th.msgs.at(-1).mentions, moId, 'referrer cannot mention someone outside the chat');
+
+// same patient referred again: staff see the earlier referral; the new referrer does not
+ok('setDemo', { token: owner, on: true });
+const again = ok('submitReferral', { token: optTok, data: { ...base, patientName: 'Same', reason: 'Second problem' } }).id;
+const staffView = ok('open', { token: owner, id: again });
+assert(staffView.history.some(h => h.id === refId), 'earlier referral in patient history');
+assert(staffView.msgs.some(m => m.kind === 'staff' && /Same patient as/.test(m.text)), 'staff note about the earlier referral');
+const refView = ok('open', { token: optTok, id: again });
+assert(!refView.history.length && !refView.msgs.some(m => /Same patient/.test(m.text)), 'referrer sees neither');
+
+// demo examples: old DEMO referrals replaced by the two worked examples
+fails('resetDemo', { token: reg2 }, /Consultants only/);
+ok('resetDemo', { token: owner });
+const demos = rows('Referrals').filter(x => x.demo === 'yes').map(x => x.id).sort();
+assert.deepStrictEqual(demos, ['RDEMO1', 'RDEMO2']);
+assert(!rows('Messages').some(m => m.referralId === again), 'old demo chat deleted');
+const d2 = ok('open', { token: reg2, id: 'RDEMO2' });
+assert(d2.members.some(m => /Nomsa Khumalo/.test(m.name)) && d2.can.message && d2.msgs.some(m => m.kind === 'member'), 'demo chat readable and answerable');
+assert(d2.msgs.find(m => m.replyTo).replyTo === d2.msgs[3].id, 'demo reply points at the photo request');
+ok('resetDemo', { token: owner });
+assert.strictEqual(rows('Referrals').filter(x => x.demo === 'yes').length, 2, 'reset twice: still two');
+ok('setDemo', { token: owner, on: false });
 
 // sessions slide: still logged in after 20 days, and the expiry moves forward on use
 clock.now += 20 * 864e5; ctx.cache_().remove('s:' + ctx.sha_(owner));

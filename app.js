@@ -310,8 +310,10 @@ function List({ d, sync }) {
 // ---------- one referral: details + chat ----------
 
 const fileCache = new Map();
+const APP_JS = (document.querySelector('script[src*="app.js"]') || {}).src || location.href;
+const kitUrl = k => new URL('kit/' + k + '.jpg', APP_JS).href;   // toolkit + demo pictures (kit/ folder)
 function Att({ f }) {
-  const [url, setUrl] = useState(fileCache.get(f.id));
+  const [url, setUrl] = useState(f.kit ? kitUrl(f.kit) : fileCache.get(f.id));
   useEffect(() => {
     if (url) return;
     api('getFile', { id: f.id }).then(r => {
@@ -328,10 +330,13 @@ function Att({ f }) {
   return html`<a class="att" href=${url} target="_blank">📄 ${f.name}</a>`;
 }
 
-let staffList = null;   // GSH staff for hand over / add people: fetched once per visit
+let staffList = null;   // GSH staff for hand over / add people / @mentions: fetched once per visit
+const getStaff = () => staffList || (staffList = api('listStaff').then(x => x.staff).catch(e => { staffList = null; throw e; }));
+const short = name => name.replace(/ \([^)]*\)$/, '');   // "Saib X (Registrar)" -> "Saib X"
+const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 function People({ d, t, act, sync }) {
-  const r = t.ref, me = d.me.id, isStaff = d.me.role !== 'referrer', [staff, setStaff] = useState(staffList);
-  useEffect(() => { if (isStaff && !staffList) api('listStaff').then(x => setStaff(staffList = x.staff)).catch(e => alert(e.message)); }, []);
+  const r = t.ref, me = d.me.id, isStaff = d.me.role !== 'referrer', [staff, setStaff] = useState(null);
+  useEffect(() => { if (isStaff) Promise.resolve(getStaff()).then(setStaff).catch(e => alert(e.message)); }, []);
   const inChat = new Set(t.members.map(m => m.id));
   const form = action => e => {
     e.preventDefault();
@@ -363,6 +368,7 @@ const jump = id => { const el = document.getElementById('m-' + id); if (el) { el
 function Thread({ d, t, setT, sync }) {
   const [text, setText] = useState(''), [files, setFiles] = useState([]), [busy, setBusy] = useState(''), [panel, setPanel] = useState('');
   const [reply, setReply] = useState(null), [pending, setPending] = useState([]);   // pending: my messages on their way to the server
+  const [ment, setMent] = useState([]), [sug, setSug] = useState(null), [kit, setKit] = useState(false);   // @mentions picked, suggestions shown, toolkit open
   const end = useRef(), box = useRef();
   useEffect(() => { end.current && end.current.scrollIntoView(); }, [t && t.msgs.length, pending.length]);
   useEffect(() => setReply(null), [t && t.ref.id]);
@@ -372,15 +378,41 @@ function Thread({ d, t, setT, sync }) {
   const act = async (label, fn) => { if (busy) return; setBusy(label); try { fresh(await fn()); } catch (e) { alert(e.message); } setBusy(''); };
 
   // messages show at once with a clock; the server's answer replaces them (same request id, so a retry never doubles up)
-  const post = m => api('sendMessage', { id: r.id, text: m.text, fileIds: m.files.map(f => f.id), replyTo: m.replyTo, rid: m.id })
+  const post = m => api('sendMessage', { id: r.id, text: m.text, fileIds: m.files.filter(f => f.id).map(f => f.id), kit: m.kit, mentions: m.mentions, replyTo: m.replyTo, rid: m.id })
     .then(res => { fresh(res); setPending(p => p.filter(x => x.id !== m.id)); })
     .catch(er => setPending(p => p.map(x => x.id === m.id ? { ...x, tick: 'failed', err: er.message } : x)));
   const send = e => {
     e.preventDefault();
     if (!text.trim() && !files.length) return;
-    const m = { id: 'tmp' + Date.now().toString(36), senderId: d.me.id, kind: 'msg', text: text.trim(), files, ts: Date.now(), tick: 'pending', refId: r.id, replyTo: reply ? reply.id : '' };
-    setPending(p => [...p, m]); setText(''); setFiles([]); setReply(null);
+    const mentions = ment.filter(c => text.includes('@' + c.short)).map(c => c.id);
+    const m = { id: 'tmp' + Date.now().toString(36), senderId: d.me.id, kind: 'msg', text: text.trim(), files, mentions, ts: Date.now(), tick: 'pending', refId: r.id, replyTo: reply ? reply.id : '' };
+    setPending(p => [...p, m]); setText(''); setFiles([]); setReply(null); setMent([]); setSug(null);
     post(m);
+  };
+  const sendKit = k => {   // a toolkit picture with its explanation, sent straight away
+    const m = { id: 'tmp' + Date.now().toString(36), senderId: d.me.id, kind: 'msg', text: KIT[k].caption, files: [{ kit: k, name: KIT[k].name, mime: 'image/jpeg' }], kit: k, ts: Date.now(), tick: 'pending', refId: r.id, replyTo: '' };
+    setPending(p => [...p, m]); setKit(false); post(m);
+  };
+  // typing "@na" shows matching people: the chat's members, plus all GSH staff for staff users (they join the chat when sent)
+  const typed = e => {
+    const v = e.target.value, q = (v.slice(0, e.target.selectionStart).match(/(?:^|\s)@([^\s@]{0,20})$/) || [])[1];
+    setText(v);
+    if (q == null) return setSug(null);
+    Promise.resolve(staff ? getStaff() : []).catch(() => []).then(all => {
+      const seen = new Set([d.me.id]), list = [];
+      [...t.members, ...all].forEach(x => { if (!seen.has(x.id)) { seen.add(x.id); list.push({ id: x.id, short: short(x.name), name: x.name }); } });
+      setSug(list.filter(c => c.short.toLowerCase().split(' ').some(w => w.startsWith(q.toLowerCase())) || c.short.toLowerCase().startsWith(q.toLowerCase())).slice(0, 6));
+    });
+  };
+  const pick = c => {
+    const el = box.current, at = el ? el.selectionStart : text.length, before = text.slice(0, at).replace(/@[^\s@]*$/, '@' + c.short + ' ');
+    setText(before + text.slice(at)); setMent(x => [...x, c]); setSug(null);
+    setTimeout(() => { if (el) { el.focus(); el.setSelectionRange(before.length, before.length); } });
+  };
+  const names = t.members.map(x => short(x.name)).filter(n => n.length > 1).sort((a, b) => b.length - a.length);
+  const hl = txt => {   // bold the @mentions of people in this chat
+    if (!names.length || !txt.includes('@')) return txt;
+    return txt.split(new RegExp('(@(?:' + names.map(esc).join('|') + '))')).map((part, i) => i % 2 ? html`<b class="mention">${part}</b>` : part);
   };
   const retry = m => { setPending(p => p.map(x => x.id === m.id ? { ...x, tick: 'pending' } : x)); post(m); };
   const byId = Object.fromEntries(t.msgs.map(m => [m.id, m]));
@@ -401,6 +433,11 @@ function Thread({ d, t, setT, sync }) {
     ${panel === 'people' && html`<${People} d=${d} t=${t} act=${act} sync=${sync} />`}
     ${!staff && r.triage === 'red' && r.status === 'sent' && !r.firstResponseAt && html`<div class="alert"><b>RED referral.</b> Please call if there is no response within 15 minutes:
       ${d.status.oncall ? html` ${d.status.oncall.name} ${tel(d.status.oncall.phone)}` : withTel(d.status.message)}</div>`}
+    ${t.history && t.history.length > 0 && html`<details class="card history">
+      <summary><b>Patient referred before (${t.history.length})</b> <small class="muted">· only GSH staff see this</small></summary>
+      ${t.history.map(h => html`<a class="row hist" href=${'#/r/' + h.id}><i class=${'dot ' + h.triage}></i>
+        <span class="grow"><b>${fmt(h.created)}</b> · ${STATUS_LABEL[h.status]}${h.assignee ? ' · ' + short(h.assignee) : ''}<br /><small class="muted ell">${h.reason} · ${h.referrer}</small></span></a>`)}
+    </details>`}
     <details class="card">
       <summary>Patient & referral details</summary>
       <dl>
@@ -430,7 +467,7 @@ function Thread({ d, t, setT, sync }) {
         return html`<div id=${'m-' + m.id} class=${'msg ' + (m.senderId === d.me.id ? 'me' : 'them') + (m.kind === 'intervention' ? ' interv' : '') + (m.tick === 'failed' ? ' failed' : '')}>
           <small class="who">${who(m)}${m.kind === 'intervention' ? ' · consultant intervention' : ''}</small>
           ${q && html`<button type="button" class="quote" onClick=${() => jump(q.id)}><b>${who(q)}</b><span class="ell">${q.text || '📎 Attachment'}</span></button>`}
-          ${m.text && html`<div class="pre">${m.text}</div>`}
+          ${m.text && html`<div class="pre">${hl(m.text)}</div>`}
           ${m.files.map(f => html`<${Att} f=${f} />`)}
           <small class="time">
             ${t.can.message && !tmp && html`<button type="button" class="link reply" onClick=${() => { setReply(m); box.current && box.current.focus(); }}>↩ Reply</button>`}
@@ -458,9 +495,15 @@ function Thread({ d, t, setT, sync }) {
       ${reply && html`<div class="replying"><div class="grow"><b>Replying to ${reply.senderId === d.me.id ? 'your message' : reply.sender}</b><small class="ell">${reply.text || '📎 Attachment'}</small></div>
         <button type="button" class="link" onClick=${() => setReply(null)} aria-label="Cancel reply">✕</button></div>`}
       ${files.length > 0 && html`<small>${files.length} attachment(s) ready <button type="button" class="link" onClick=${() => setFiles([])}>remove</button></small>`}
+      ${sug && sug.length > 0 && html`<div class="sug" role="listbox">${sug.map(c => html`<button type="button" role="option" onClick=${() => pick(c)}>
+        <b>@${c.short}</b> <small class="muted">${c.name.slice(c.short.length).replace(/[()]/g, '')}${t.members.some(x => x.id === c.id) ? '' : ' · will be added to the chat'}</small></button>`)}</div>`}
+      ${kit && html`<div class="kit">${Object.keys(KIT).map(k => html`<button type="button" onClick=${() => sendKit(k)}>
+        <img src=${kitUrl(k)} alt="" /><span><b>${KIT[k].name}</b><small class="muted">${KIT[k].caption.slice(0, 90)}…</small></span></button>`)}
+        <small class="muted">Tap one to send the picture with its explanation.</small></div>`}
       <div class="row">
         <label class="btn icon" title="Attach photo, video or PDF">📎<input type="file" hidden multiple accept="image/*,video/*,application/pdf" onChange=${attach} /></label>
-        <textarea rows="1" placeholder="Message" ref=${box} value=${text} onInput=${e => setText(e.target.value)}></textarea>
+        ${staff && html`<button type="button" class=${'btn icon' + (kit ? '' : ' alt')} title="Toolkit: eye shield, paper-clip speculum, example photo" onClick=${() => setKit(!kit)}>🧰</button>`}
+        <textarea rows="1" placeholder=${staff ? 'Message (type @ to mention someone)' : 'Message'} ref=${box} value=${text} onInput=${typed}></textarea>
         <button class="btn icon" disabled=${busy === 'Uploading…' || (!text.trim() && !files.length)} aria-label="Send">➤</button>
       </div>
       ${busy && html`<small class="muted">${busy}</small>`}
@@ -670,7 +713,8 @@ function NewReferral({ d, sync }) {
         </ol></details>
         ${['R', 'L'].map(e => {
           const key = 'eye' + e, list = data[key] || [];
-          return html`<div class=${fc(key, 'slot')} id=${'f-' + key}><b>${eyeName(e)} close-up *</b>${E(key)}
+          return html`<div class=${fc(key, 'slot')} id=${'f-' + key}><div class="row"><b>${eyeName(e)} close-up *</b>
+              <a class="example" href=${kitUrl('photo')} target="_blank"><img src=${kitUrl('photo')} alt="Example of a good eye photo" /><small>Example</small></a></div>${E(key)}
             <div class="atts">${list.map((f, i) => html`<div class="thumb"><${Att} f=${f} /><button type="button" class="link" onClick=${() => drop(key, i)}>remove</button></div>`)}</div>
             <label class="btn alt sm">📷 ${list.length ? 'Add another' : 'Take or choose photo'}<input type="file" hidden multiple accept="image/*" onChange=${attachTo(key)} /></label>
           </div>`;
@@ -883,6 +927,8 @@ function OnCall({ d, sync }) {
       <h3>Demo mode (temporary)</h3>
       <p><small>While on, <b>any account</b> (staff too) can send referrals at <b>any hour</b>, every staff account is notified, and any doctor can reply. Demo referrals are tagged DEMO and left out of the statistics.</small></p>
       <button type="button" class=${'btn ' + (st.demo ? 'alt' : '')} disabled=${busy} onClick=${() => act('setDemo', { on: !st.demo })}>${st.demo ? 'Turn demo mode off' : 'Turn demo mode on'}</button>
+      ${st.demo && html`<p><small>Worked examples to show people: a RED suspected retinal artery occlusion (accepted, with an @mention) and an ORANGE grinding injury (toolkit pictures, a hand over, still open so you can accept it live).</small></p>
+        <button type="button" class="btn alt" disabled=${busy} onClick=${() => confirm('Delete all DEMO referrals and make the two worked examples again?') && act('resetDemo')}>Reset demo examples</button>`}
     </div>`}
     <p class="muted"><small>Rostered doctors go on call automatically at 08:00 (Roster tab in the sheet). Everyone goes off call at 16:00, on weekends and on public holidays.</small></p>
   </main>`;

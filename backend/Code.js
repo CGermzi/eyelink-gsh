@@ -7,7 +7,7 @@ var TABS = {
     'patientName', 'patientSurname', 'idNumber', 'dob', 'sex', 'age', 'noIdReason', 'foreigner', 'docNumber', 'folderNumber', 'address', 'suburb', 'facility', 'occupation', 'patientPhone',
     'reason', 'vaRight', 'vaRightNote', 'vaLeft', 'vaLeftNote', 'clinicalSummary', 'questions', 'assigneeId', 'assignee', 'acceptedAt', 'apptDate', 'clinic', 'advice', 'firstResponseAt', 'escalatedAt',
     'oncall', 'participants', 'firstResponder', 'demo', 'lastMsgAt', 'lastMsg', 'files', 'img1', 'img2', 'img3', 'img4'],
-  Messages: ['id', 'referralId', 'ts', 'senderId', 'sender', 'kind', 'text', 'files', 'replyTo'],   // kind: msg | intervention | system | member (joined/left/handed over) | staff (staff = hidden from referrer)
+  Messages: ['id', 'referralId', 'ts', 'senderId', 'sender', 'kind', 'text', 'files', 'replyTo', 'mentions'],   // kind: msg | intervention | system | member (joined/left/handed over) | staff (staff = hidden from referrer)
   Reads: ['referralId', 'userId', 'readAt', 'archivedAt'],
   Sessions: ['tokenHash', 'userId', 'expires'],
   Drafts: ['userId', 'startedAt', 'updated', 'json'],
@@ -354,6 +354,9 @@ var AUTHED = {
     deleteDraft_(u.id);
     var auto = setting_('auto_reply');
     if (auto) addMsg_(row, null, 'system', auto);
+    var seen = history_(row);
+    if (seen.length) addMsg_(row, null, 'staff', 'Same patient as ' + seen.length + ' earlier referral' + (seen.length > 1 ? 's' : '') + ': ' +
+      seen.map(function (h) { return h.id + ' (' + Utilities.formatDate(new Date(h.created), 'Africa/Johannesburg', 'd MMM yyyy') + ')'; }).join(', ') + '. See Patient history in the details.');
     markRead_(id, u.id);
     var to = st.demo ? staffIds_() : st.oncall ? [st.oncall.id] : [];   // demo: every staff account gets it
     push_(to.filter(function (x) { return x !== u.id; }), (st.demo ? 'DEMO ' : '') + TRIAGE_INFO[d.triage].label + ' referral', row.reason, id, d.triage === 'red');
@@ -365,10 +368,17 @@ var AUTHED = {
     var t = thread_(r.id, u, false);
     if (!t.can.message) throw new Error('You can only message on referrals you are involved in');
     var text = clean_(r.text, 5000), files = attach_(r.fileIds || [], r.id, u);
+    if (KIT[r.kit] && u.role !== 'referrer') files.push({ kit: r.kit, name: KIT[r.kit].name, mime: 'image/jpeg' });   // toolkit picture
     if (!text && !files.length) throw new Error('Empty message');
-    var ref = find_('Referrals', 'id', r.id);
+    var ref = find_('Referrals', 'id', r.id), ps = ids_(t);
     var replyTo = /^M[0-9a-f]{8}$/.test(r.replyTo || '') ? r.replyTo : '';
-    addMsg_(ref, u, t.can.intervene ? 'intervention' : 'msg', text, files, replyTo);
+    // @mentions: referrers can mention people in the chat; staff can mention any GSH staff member, who is then added to the chat
+    var ment = (r.mentions || []).slice(0, 10).map(user_).filter(function (x, i, a) {
+      return x && x.id !== u.id && x.status === 'active' && a.indexOf(x) === i && (ps.indexOf(x.id) >= 0 || (u.role !== 'referrer' && x.role !== 'referrer'));
+    });
+    var added = ment.filter(function (x) { return ps.indexOf(x.id) < 0; });
+    if (added.length) setMembers_(ref, u, ps.concat(u.id, added.map(function (x) { return x.id; })), {}, displayName(u) + ' added ' + added.map(displayName).join(', ') + ' to the chat.');
+    addMsg_(ref, u, t.can.intervene ? 'intervention' : 'msg', text, files, replyTo, ment.map(function (x) { return x.id; }));
     markRead_(r.id, u.id);
     bump_();
     return thread_(r.id, u, false);
@@ -450,6 +460,17 @@ var AUTHED = {
     setOncall_(to, u, 'handover');
     push_([to.id], 'You are now on call', displayName(u) + ' handed GSH Ophthalmology referrals over to you', '');
     return { status: status_() };
+  },
+
+  // delete every DEMO referral and make the two worked examples in Demo.js again
+  resetDemo: function (r, u) {
+    consultantOnly_(u);
+    if (!status_().demo) throw new Error('Turn demo mode on first');
+    var n = locked_(clearDemo_);
+    seedDemo_();
+    log_('reset demo examples', u, null, n + ' demo referrals replaced');
+    bump_();
+    return { ok: true };
   },
 
   setDemo: function (r, u) {   // temporary: lets any account send referrals to all staff, at any hour
@@ -566,7 +587,11 @@ function thread_(id, u, opening) {
   if (ref.assigneeId) { var a = user_(ref.assigneeId); detail.assigneePhone = a && a.phone; }
   return {
     ref: detail, msgs: msgs,
-    members: parts.map(function (id) { var x = user_(id); return { id: id, name: x ? displayName(x) : id === ref.referrerId ? ref.referrer : 'Unknown', role: x ? x.role : '' }; }),
+    members: parts.map(function (id) {
+      var x = user_(id), m = x ? null : msgs.filter(function (m) { return m.senderId === id; })[0];   // demo people have no account
+      return { id: id, name: x ? displayName(x) : id === ref.referrerId ? ref.referrer : m ? m.sender : 'Unknown', role: x ? x.role : '' };
+    }),
+    history: u.role === 'referrer' ? [] : history_(ref),   // the same patient's other referrals: GSH staff only
     can: {
       message: canMsg,
       intervene: u.role === 'consultant' && !isPart,
@@ -581,14 +606,33 @@ function participants_(ref, msgs) {
   if (!ref.participants) msgs.forEach(function (m) { if (m.kind === 'msg' || m.kind === 'intervention') p.push(m.senderId); });   // rows from before that column
   return p.filter(function (x, i) { return x && p.indexOf(x) === i; });
 }
+// the same patient = same SA ID, passport/permit number or GSH folder number
+function history_(ref) {
+  var s = sh_('Referrals'), lr = s.getLastRow(), rows = [];
+  if (lr < 2) return [];
+  ['idNumber', 'docNumber', 'folderNumber'].forEach(function (k) {
+    var v = String(ref[k] || '').trim();
+    if (v.length < 4) return;
+    s.getRange(2, TABS.Referrals.indexOf(k) + 1, lr - 1, 1).createTextFinder(v).matchEntireCell(true).findAll()
+      .forEach(function (c) { if (c.getRow() !== ref._row && rows.indexOf(c.getRow()) < 0) rows.push(c.getRow()); });
+  });
+  return rows.slice(0, 20).map(function (r) {
+    var v = s.getRange(r, 1, 1, DATA_COLS).getValues()[0], x = {};
+    TABS.Referrals.slice(0, DATA_COLS).forEach(function (k, j) { x[k] = v[j] instanceof Date ? v[j].getTime() : v[j]; });
+    return { id: x.id, created: x.created, triage: x.triage, status: x.status, reason: x.reason, referrer: x.referrer, assignee: x.assignee };
+  }).sort(function (a, b) { return b.created - a.created; });
+}
 function ids_(t) { return t.members.map(function (m) { return m.id; }); }
 
 // joined / left / handed over: save the new member list, say so in the chat, tell only the person it concerns
-function members_(ref, u, ps, patch, text, notify, title) {
+function setMembers_(ref, u, ps, patch, text) {
   patch.participants = ps.filter(function (x, i) { return x && ps.indexOf(x) === i; }).join(',');
   set_('Referrals', ref._row, patch);
   for (var k in patch) ref[k] = patch[k];
   addMsg_(ref, u, 'member', text);
+}
+function members_(ref, u, ps, patch, text, notify, title) {
+  setMembers_(ref, u, ps, patch, text);
   push_(notify, title, displayName(u) + ': ' + (ref.reason || ''), ref.id, false);
   bump_();
   return thread_(ref.id, u, false);
@@ -605,11 +649,12 @@ function viewed_(u, ref) {
   }
 }
 
-function addMsg_(ref, u, kind, text, files, replyTo) {
+function addMsg_(ref, u, kind, text, files, replyTo, mentions) {
+  mentions = mentions || [];
   var now = new Date();
   append_('Messages', {
     id: 'M' + Utilities.getUuid().slice(0, 8), referralId: ref.id, ts: now, senderId: u ? u.id : '',
-    sender: u ? displayName(u) : 'GSH Ophthalmology', kind: kind, text: text || '', files: JSON.stringify(files || []), replyTo: replyTo || ''
+    sender: u ? displayName(u) : 'GSH Ophthalmology', kind: kind, text: text || '', files: JSON.stringify(files || []), replyTo: replyTo || '', mentions: mentions.join(',')
   });
   if (kind === 'staff') return;
   var patch = { updated: now, lastMsgAt: now, lastMsg: (text || 'Attachment').slice(0, 80) };
@@ -621,7 +666,8 @@ function addMsg_(ref, u, kind, text, files, replyTo) {
   if (!u) return;
   // participants are kept on the referral row, so no second read of Messages
   var st = status_(), to = ps.concat(ref.referrerId, ref.assigneeId || [], ref.status === 'sent' && st.oncall ? [st.oncall.id] : [])
-    .filter(function (x, i, a) { return x && x !== u.id && a.indexOf(x) === i; });
+    .filter(function (x, i, a) { return x && x !== u.id && a.indexOf(x) === i && mentions.indexOf(x) < 0; });
+  push_(mentions, displayName(u) + ' mentioned you', text.slice(0, 120), ref.id, false);
   push_(to, 'New message: ' + TRIAGE_INFO[ref.triage].label + ' referral', (kind === 'intervention' ? 'Consultant: ' : '') + (ref.reason || ''), ref.id, false);
 }
 

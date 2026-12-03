@@ -158,3 +158,11 @@ dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margi
   display: flex; align-items: center; justify-content: flex-end; padding-right: 18px; }
 .swipe .item { position: relative; margin: 0; transition: transform .2s; }
 .people .row { padding: 4px 0; } .people form { margin-top: 10px; } .people select { min-width: 0; }
+.mention { color: var(--accent); }
+.sug { display: flex; flex-direction: column; background: var(--card); border: 1px solid var(--line); border-radius: 10px; margin-bottom: 6px; overflow: hidden; }
+.sug button, .kit button { text-align: left; background: none; border: 0; border-bottom: 1px solid var(--line); padding: 8px 10px; font: inherit; color: inherit; }
+.kit { background: var(--card); border: 1px solid var(--line); border-radius: 10px; margin-bottom: 6px; padding-bottom: 6px; }
+.kit button { display: flex; gap: 10px; align-items: center; width: 100%; } .kit img { width: 64px; height: 48px; object-fit: cover; border-radius: 6px; flex: none; }
+.kit span { display: flex; flex-direction: column; min-width: 0; } .kit > small { display: block; padding: 6px 10px 0; }
+.example { display: flex; flex-direction: column; align-items: center; text-decoration: none; } .example img { width: 64px; height: 48px; object-fit: cover; border-radius: 6px; border: 2px solid var(--green); }
+.history { border-left: 4px solid var(--orange); } .hist { padding: 6px 0; color: inherit; text-decoration: none; justify-content: flex-start; }

@@ -234,8 +234,8 @@ const listPrefs = { tab: 'mine', arch: false, q: '', status: '', triage: '', doc
 const rank = r => TRIAGE.indexOf(r.triage);
 const lastAct = r => r.lastMsgAt || r.created;
 const SORTS = {
-  triage: (a, b) => ((a.status === 'sent') !== (b.status === 'sent') ? (a.status === 'sent' ? -1 : 1) : 0)
-    || (a.status === 'sent' ? (isEsc(b) - isEsc(a)) || (rank(a) - rank(b)) || (a.created - b.created) : lastAct(b) - lastAct(a)),
+  triage: (a, b) => (rank(a) - rank(b)) || ((a.status === 'sent') !== (b.status === 'sent') ? (a.status === 'sent' ? -1 : 1) : 0)
+    || (a.status === 'sent' ? (isEsc(b) - isEsc(a)) || (a.created - b.created) : lastAct(b) - lastAct(a)),
   newest: (a, b) => b.created - a.created,
   oldest: (a, b) => a.created - b.created,
   activity: (a, b) => lastAct(b) - lastAct(a)
@@ -263,7 +263,7 @@ function List({ d, sync }) {
 
   if (!staff) {
     const draftOk = draft && draft.startedAt && Date.now() - draft.startedAt < 864e5;
-    const refs = d.refs.filter(r => r.archived === p.arch).sort(SORTS.activity);
+    const refs = d.refs.filter(r => r.archived === p.arch).sort(SORTS.triage);
     return html`<main>
       ${!d.status.online && html`<div class="alert">${withTel(d.status.message)}</div>`}
       ${d.status.online || d.status.demo || draftOk

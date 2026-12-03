@@ -371,7 +371,8 @@ const demos = rows('Referrals').filter(x => x.demo === 'yes').map(x => x.id).sor
 assert.deepStrictEqual(demos, ['RDEMO1', 'RDEMO2']);
 assert(!rows('Messages').some(m => m.referralId === again), 'old demo chat deleted');
 const d2 = ok('open', { token: reg2, id: 'RDEMO2' });
-assert(d2.members.some(m => /Nomsa Khumalo/.test(m.name)) && d2.can.message && d2.msgs.some(m => m.kind === 'member'), 'demo chat readable and answerable');
+assert(d2.members.some(m => /Casper G/.test(m.name)) && d2.ref.assignee === 'Casper G (Consultant)' && d2.can.message, 'demo referral comes to the owner');
+assert(ok('open', { token: owner, id: 'RDEMO1' }).msgs.some(m => m.senderId === ownerId && /Lindiwe/.test(m.text)), 'owner wrote the replies');
 assert(d2.msgs.find(m => m.replyTo).replyTo === d2.msgs[3].id, 'demo reply points at the photo request');
 ok('resetDemo', { token: owner });
 assert.strictEqual(rows('Referrals').filter(x => x.demo === 'yes').length, 2, 'reset twice: still two');

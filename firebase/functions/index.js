@@ -21,6 +21,8 @@ const env = k => process.env[k] || '';
 const APP_URL = 'https://cgermzi.github.io/eyelink-gsh/';
 const WEB_API_KEY = 'AIzaSyCXFr8K3FuL6-Fss3WnZmIX1YdIEkn06Ug';   // public web identifier (same as config.js)
 const RED_MS = 15 * 60e3;
+// PAUSED while testing (owner, 2026-12-04): an unanswered RED with nobody on call does not page the consultants/owner. Set true at launch.
+const RED_ALERT_WHEN_NOBODY_ON_CALL = false;
 const DEFAULT_SETTINGS = {
   offline_message: 'GSH Ophthalmology is not receiving referrals right now. For RED ophthalmic emergencies, phone the ophthalmology registrar on call via the GSH switchboard: 021 404 9111.',
   auto_reply: 'Thank you for your referral to GSH Ophthalmology. We handle high volumes while running a clinical service, so please bear with us.',
@@ -918,7 +920,8 @@ exports.tick = onSchedule({ schedule: 'every 5 minutes', timeZone: 'Africa/Johan
     const x = d.data();
     const due = x.escalatedAt ? now - x.escalatedAt >= RED_MS - 60e3 : now - x.created >= RED_MS;
     if (x.firstResponseAt || !due || x.demo || x.example) continue;   // demos and examples never raise the alarm
-    to = to || (st.oncall ? [st.oncall.id] : await staffIds(true));   // nobody on call (e.g. sent from a draft): the consultants
+    if (!st.oncall && !RED_ALERT_WHEN_NOBODY_ON_CALL) break;   // paused: whoever goes on call next is alerted straight away
+    to = to || (st.oncall ? [st.oncall.id] : await staffIds(true));   // nobody on call: the consultants
     await d.ref.update({ escalatedAt: now });
     await push(to, 'RED referral unanswered', x.reason + ' - waiting ' + Math.round((now - x.created) / 60000) + ' min', d.id, true);
   }

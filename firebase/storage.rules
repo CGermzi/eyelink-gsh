@@ -1,21 +1,22 @@
 rules_version = '2';
-// Photos, videos and PDFs. Uploads go to up/{uid}/{fileId}. File ids are long random names made by the app, so a file can
-// only be opened by someone who can see the referral (or message) that lists it.
+// Photos, videos and PDFs. Uploads go to up/{uid}/{fileId}. GSH staff and the uploader may open them; when the api function
+// attaches a file to a referral it writes the referrer's uid into the file's `viewers` metadata, so they may open it too.
 service firebase.storage {
   match /b/{bucket}/o {
     function ok() { return request.auth != null && request.auth.token.email_verified == true && request.auth.token.active == true; }
     function staff() { return ok() && request.auth.token.role != 'referrer'; }
 
     match /up/{uid}/{fileId} {
-      allow create: if ok() && request.auth.uid == uid && request.resource.size < 25 * 1024 * 1024
-        && request.resource.contentType.matches('image/.*|video/.*|application/pdf');
-      allow read: if ok() && (staff() || request.auth.uid == uid || fileId.size() >= 20);
+      allow create: if ok() && request.auth.uid == uid && request.resource.size > 0 && request.resource.size < 25 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|gif|webp|heic|heif)|video/.*|application/pdf');
+      allow read: if ok() && (staff() || request.auth.uid == uid
+        || (resource.metadata != null && resource.metadata.viewers != null && request.auth.uid in resource.metadata.viewers.split(',')));
     }
 
     // profile photos: anyone signed in may see them; only you may change yours
     match /photos/{uid} {
       allow read: if ok();
-      allow create, update: if ok() && request.auth.uid == uid && request.resource.size < 5 * 1024 * 1024 && request.resource.contentType.matches('image/.*');
+      allow create, update: if ok() && request.auth.uid == uid && request.resource.size > 0 && request.resource.size < 5 * 1024 * 1024 && request.resource.contentType.matches('image/(jpeg|png|webp)');
       allow delete: if ok() && request.auth.uid == uid;
     }
   }

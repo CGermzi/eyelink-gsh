@@ -36,6 +36,7 @@ const rows = n => ctx.read_(n);
 const statusNow = () => ok('sync', { token: owner }).status;
 
 gas.PropertiesService.getScriptProperties().setProperty('OWNER_EMAIL', 'owner@example.com');
+gas.PropertiesService.getScriptProperties().setProperty('LEGACY_API', '1');   // the old app's API, still tested here
 ctx.setup();
 gas.sheets.Reads.rows[0] = ['referralId', 'userId', 'readAt'];
 gas.sheets.Log.rows[0] = ['ts', 'action'];

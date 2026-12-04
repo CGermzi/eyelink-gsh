@@ -4,6 +4,21 @@ importScripts('config.js');
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', e => e.waitUntil(clients.claim()));
 
+// Opens without signal: the page comes from the network when it can (so updates arrive) and from this phone when it can't;
+// versioned app files (?v=…) and the Firebase/Preact libraries are kept on the phone. No patient data is cached here.
+const APP_CACHE = 'eyelink-app';
+const keep = (req, res) => { if (res.ok) { const c = res.clone(); caches.open(APP_CACHE).then(x => x.put(req, c)); } return res; };
+self.addEventListener('fetch', e => {
+  const req = e.request, u = new URL(req.url);
+  if (req.method !== 'GET') return;
+  const own = u.origin === location.origin;
+  if (req.mode === 'navigate' || (own && /\/(index\.html)?$/.test(u.pathname))) {
+    e.respondWith(fetch(req).then(r => keep(req, r)).catch(() => caches.match(req).then(r => r || caches.match(self.registration.scope))));
+  } else if ((own && u.search.startsWith('?v=')) || /^https:\/\/(www\.gstatic\.com\/firebasejs\/|unpkg\.com\/)/.test(req.url)) {
+    e.respondWith(caches.match(req).then(hit => hit || fetch(req).then(r => keep(req, r))));
+  }
+});
+
 self.addEventListener('push', e => {
   let p = {};
   try { p = e.data ? e.data.json() : {}; } catch (x) {}

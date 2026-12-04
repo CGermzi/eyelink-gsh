@@ -10,12 +10,20 @@
   <link rel="manifest" href="manifest.json">
   <link rel="icon" href="icon-192.png">
   <link rel="apple-touch-icon" href="apple-touch-icon.png">
-  <link rel="stylesheet" href="style.css?v=32">
+  <link rel="stylesheet" href="style.css?v=33">
+  <!-- start fetching the app and its libraries straight away (saves a round trip on a cold start) -->
+  <link rel="preconnect" href="https://www.gstatic.com" crossorigin>
+  <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin>
+  <link rel="preconnect" href="https://us-central1-eyelink-gsh.cloudfunctions.net" crossorigin>
+  <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js">
+  <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js">
+  <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js">
+  <link rel="modulepreload" href="https://unpkg.com/htm@3.1.1/preact/standalone.module.js">
 </head>
 <body>
   <div id="app"></div>
-  <script src="config.js?v=32"></script>
-  <script src="backend/shared.js?v=32"></script>
-  <script type="module" src="app.js?v=32"></script>
+  <script src="config.js?v=33"></script>
+  <script src="backend/shared.js?v=33"></script>
+  <script type="module" src="app.js?v=33"></script>
 </body>
 </html>

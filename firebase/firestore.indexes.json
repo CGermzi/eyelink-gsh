@@ -1,11 +1,112 @@
 {
   "indexes": [
-    { "collectionGroup": "referrals", "queryScope": "COLLECTION", "fields": [
-      { "fieldPath": "participants", "arrayConfig": "CONTAINS" }, { "fieldPath": "updated", "order": "DESCENDING" } ] },
-    { "collectionGroup": "referrals", "queryScope": "COLLECTION", "fields": [
-      { "fieldPath": "referrerId", "order": "ASCENDING" }, { "fieldPath": "updated", "order": "DESCENDING" } ] },
-    { "collectionGroup": "messages", "queryScope": "COLLECTION", "fields": [
-      { "fieldPath": "vis", "order": "ASCENDING" }, { "fieldPath": "ts", "order": "ASCENDING" } ] }
+    {
+      "collectionGroup": "referrals",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "participants",
+          "arrayConfig": "CONTAINS"
+        },
+        {
+          "fieldPath": "updated",
+          "order": "DESCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "referrals",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "referrerId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "updated",
+          "order": "DESCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "messages",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "vis",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "ts",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "referrals",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "status",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "updated",
+          "order": "ASCENDING"
+        }
+      ]
+    }
   ],
-  "fieldOverrides": []
+  "fieldOverrides": [
+    {
+      "collectionGroup": "referrals",
+      "fieldPath": "clinicalSummary",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "referrals",
+      "fieldPath": "questions",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "referrals",
+      "fieldPath": "files",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "referrals",
+      "fieldPath": "names",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "referrals",
+      "fieldPath": "readBy",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "referrals",
+      "fieldPath": "deliveredBy",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "referrals",
+      "fieldPath": "advice",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "referrals",
+      "fieldPath": "lastMsg",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "messages",
+      "fieldPath": "text",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "messages",
+      "fieldPath": "files",
+      "indexes": []
+    }
+  ]
 }

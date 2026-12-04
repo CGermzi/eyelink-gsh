@@ -1,7 +1,7 @@
 import { html, render, useState, useEffect, useRef } from 'https://unpkg.com/htm@3.1.1/preact/standalone.module.js';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword, sendEmailVerification, sendPasswordResetEmail, signOut } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
-import { initializeFirestore, getFirestore, persistentLocalCache, persistentMultipleTabManager, doc, collection, query, where, orderBy, limit, or, onSnapshot, getDoc, getDocs, setDoc, updateDoc, deleteDoc } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
+import { initializeFirestore, getFirestore, persistentLocalCache, persistentMultipleTabManager, doc, collection, query, where, orderBy, limit, or, onSnapshot, getDoc, getDocs, setDoc, updateDoc, deleteDoc, serverTimestamp, terminate, clearIndexedDbPersistence } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
 import { getStorage, ref as sref, uploadBytes, getBlob } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-storage.js';
 import { getFunctions, httpsCallable } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-functions.js';
 
@@ -12,8 +12,7 @@ const FB = 'https://www.gstatic.com/firebasejs/10.12.2/';
 
 // ---------- plumbing ----------
 
-const DOING = { submitReferral: 'Sending the referral', sendMessage: 'Sending your message', saveDraft: 'Saving the draft', uploadFile: 'Uploading the file',
-  accept: 'Saving the acceptance', advise: 'Saving the advice', login: 'Logging in', signup: 'Creating your account', open: 'Opening the referral' };
+const DOING = { submitReferral: 'Sending the referral', sendMessage: 'Sending your message', accept: 'Saving the acceptance', advise: 'Saving the advice', completeSignup: 'Saving your account' };
 
 // Firebase: logins, the live database (kept on the phone too, so lists open instantly and work with a weak signal),
 // photo storage, and the `api` function for every change. See firebase/DESIGN.md.
@@ -27,7 +26,7 @@ async function api(action, data = {}) {
   try { return (await call({ action, rid: rid(), ...data })).data || {}; }
   catch (e) {
     const code = String(e.code || '').replace('functions/', ''), msg = e.message || '';
-    if (code === 'unauthenticated') { signOut(auth); throw new Error('Please log in again.'); }
+    if (code === 'unauthenticated') { logOut(); throw new Error('Please log in again.'); }
     if ((code === 'internal' && msg === 'internal') || code === 'unavailable' || code === 'deadline-exceeded')
       throw new Error((DOING[action] || 'Contacting EyeLink') + ' failed: no answer from the EyeLink server (weak signal?). Nothing you typed is lost. Check your connection and try again.');
     throw Object.assign(new Error(msg), { field: e.details && e.details.field });
@@ -54,7 +53,7 @@ function access(ref, me, st) {
   const isPart = parts.includes(me.id), isOncall = !!(st.oncall && st.oncall.id === me.id);
   return { parts, isPart, isOncall,
     message: me.role === 'referrer' ? ref.referrerId === me.id : me.role === 'consultant' || isPart || (RECEIVERS.includes(me.role) && isOncall && ref.status === 'sent'),
-    intervene: me.role === 'consultant' && !isPart, outcome: RECEIVERS.includes(me.role) && (isPart || isOncall || me.role === 'consultant') };
+    intervene: me.role === 'consultant' && !isPart, outcome: RECEIVERS.includes(me.role) && (isPart || (isOncall && ref.status === 'sent') || me.role === 'consultant') };
 }
 // the open chat: ticks on my messages from the others' read / received times on the referral
 function makeThread(raw, me, st) {
@@ -66,20 +65,20 @@ function makeThread(raw, me, st) {
     members: a.parts.map(id => ({ id, name: (ref.names || {})[id] || (id === ref.referrerId ? ref.referrer : 'Unknown') })),
     can: { message: a.message, intervene: a.intervene, outcome: a.outcome } };
 }
-const markRead = (id, uid) => {
-  const now = Date.now();
-  updateDoc(doc(db, 'referrals', id), { ['readBy.' + uid]: now }).catch(() => {});
+const markRead = (id, uid, upTo) => {
+  const now = Math.max(Date.now(), upTo || 0);
+  updateDoc(doc(db, 'referrals', id), { ['readBy.' + uid]: now, ['deliveredBy.' + uid]: now }).catch(() => {});
   setDoc(doc(db, 'reads', uid), { [id]: { r: now } }, { merge: true }).catch(() => {});
 };
 const setArchived = (id, on) => setDoc(doc(db, 'reads', auth.currentUser.uid), { [id]: { a: on ? Date.now() : 0 } }, { merge: true });
 // drafts live in drafts/{uid}; a new one can only be started while GSH is receiving (the database rules check that)
-const draftGet = async () => { const x = await getDoc(doc(db, 'drafts', auth.currentUser.uid)); return x.exists() ? x.data() : {}; };
+const draftGet = async () => { const x = await getDoc(doc(db, 'drafts', auth.currentUser.uid)); return x.exists() ? { ...x.data(), startedAt: ms(x.get('startedAt')) } : {}; };
+const ms = t => t && t.toMillis ? t.toMillis() : +t || 0;   // a Firestore time or a plain number
 async function draftSave(data) {
   const ref = doc(db, 'drafts', auth.currentUser.uid), cur = await getDoc(ref);
-  if (cur.exists()) { await updateDoc(ref, { data, updated: Date.now() }); return { startedAt: cur.get('startedAt') }; }
-  const now = Date.now();
-  await setDoc(ref, { data, startedAt: now, updated: now });
-  return { startedAt: now };
+  if (cur.exists()) { await updateDoc(ref, { data, updated: Date.now() }); return { startedAt: ms(cur.get('startedAt')) }; }
+  await setDoc(ref, { data, startedAt: serverTimestamp(), updated: Date.now() });   // the server's clock (the 24 h rule)
+  return { startedAt: Date.now() };
 }
 const draftDiscard = () => deleteDoc(doc(db, 'drafts', auth.currentUser.uid));
 async function patientHistory(ref) {   // the same patient = same SA ID, passport/permit number or GSH folder number (staff only)
@@ -99,12 +98,14 @@ function useHash() {
 }
 
 const go = h => { location.hash = h; };
+const TZ = 'Africa/Johannesburg', saDay = t => new Date(t).toLocaleDateString('en-CA', { timeZone: TZ });   // YYYY-MM-DD in SA
 const fmt = ts => {
   if (!ts) return '';
-  const d = new Date(ts), today = new Date().toDateString() === d.toDateString();
-  return d.toLocaleString('en-ZA', today ? { hour: '2-digit', minute: '2-digit' } : { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const today = saDay(ts) === saDay(Date.now());
+  return new Date(ts).toLocaleString('en-ZA', today ? { timeZone: TZ, hour: '2-digit', minute: '2-digit' } : { timeZone: TZ, day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 };
-const tel = p => p ? html`<a href=${'tel:' + p}>${p}</a>` : '';
+const showPhone = p => { const m = String(p || '').match(/^\+27(\d{2})(\d{3})(\d{4})$/); return m ? '0' + m[1] + ' ' + m[2] + ' ' + m[3] : String(p || ''); };
+const tel = p => p ? html`<a href=${'tel:' + p}>${showPhone(p)}</a>` : '';
 const withTel = s => String(s || '').split(/(0\d{2} \d{3} \d{4})/).map((x, i) => i % 2 ? html`<a href=${'tel:' + x.replace(/ /g, '')}>${x}</a>` : x);
 const isEsc = r => r.triage === 'red' && r.status === 'sent' && !r.firstResponseAt && Date.now() - r.created > RED_MS;
 
@@ -123,7 +124,7 @@ function buzz(urgent) {
 }
 let onPush = () => {}, pushOn = false;
 
-// Images are shrunk on the phone before upload (1600px JPEG) so the sheet/Drive stay small and uploads are fast on mobile data.
+// Images are shrunk on the phone before upload (1600px JPEG) so storage stays small and uploads are fast on mobile data.
 async function prepFile(file) {
   if (/^image\//.test(file.type)) {
     try {
@@ -131,6 +132,7 @@ async function prepFile(file) {
       const c = document.createElement('canvas');
       c.width = Math.round(bmp.width * s); c.height = Math.round(bmp.height * s);
       c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+      bmp.close();   // free the full-size photo's memory straight away
       return { name: file.name.replace(/\.\w+$/, '') + '.jpg', mime: 'image/jpeg', blob: await new Promise(ok => c.toBlob(ok, 'image/jpeg', 0.85)) };
     } catch (e) { /* e.g. HEIC on desktop Chrome: upload as-is */ }
   }
@@ -149,13 +151,14 @@ const drainage = () => drainP || (drainP = fetch(CAPEREFER).then(r => r.text()).
 }).catch(err => { console.warn('drainage', err); drainP = null; return null; }));
 
 async function uploadAll(fileList) {
-  const out = [];
-  for (const f of fileList) {
+  return Promise.all([...fileList].map(async f => {   // in parallel: 2 photos take about as long as 1
     const p = await prepFile(f), id = randomId(), path = 'up/' + auth.currentUser.uid + '/' + id;
+    if (!/^(image\/(jpeg|png|gif|webp|heic|heif)|video\/|application\/pdf$)/.test(p.mime)) throw new Error('Only photos, videos and PDFs can be attached (' + p.name + ')');
     await uploadBytes(sref(storage, path), p.blob, { contentType: p.mime, customMetadata: { name: p.name } });
-    out.push({ id, path, name: p.name, mime: p.mime });
-  }
-  return out;
+    const local = URL.createObjectURL(p.blob);
+    fileCache.set(path, local);   // shown from the phone at once, not downloaded again
+    return { id, path, name: p.name, mime: p.mime };
+  }));
 }
 
 // ---------- push notifications ----------
@@ -215,6 +218,7 @@ function Main({ user }) {
   const [me, setMe] = useState(undefined), [admin, setAdmin] = useState(false), [ready, setReady] = useState(false);
   const [status, setStatus] = useState(null), [reads, setReads] = useState({}), [mine, setMine] = useState(null), [prac, setPrac] = useState(new Map()), [pendingN, setPendingN] = useState(0);
   const [raw, setRaw] = useState(null);   // the open chat as it arrives from the database
+  const [listErr, setListErr] = useState('');
   const seen = useRef(null), unread = useRef({}), esc = useRef({}), sentDelivered = useRef(new Set());
 
   // my profile (readable even while waiting for approval)
@@ -234,7 +238,7 @@ function Main({ user }) {
   // live data: on-call status, my read marks, my referrals (+ open and recent ones for staff), accounts waiting for approval
   useEffect(() => {
     if (!ready) return;
-    const refs = collection(db, 'referrals'), warn = e => console.warn(e);
+    const refs = collection(db, 'referrals'), warn = e => { console.warn(e); setListErr('Some referrals could not be loaded (' + (e.code || e.message) + '). Check your signal; if it keeps happening, contact support.'); };
     const subs = [
       onSnapshot(doc(db, 'config', 'status'), x => setStatus(x.data() || { online: false, oncall: null, message: 'GSH Ophthalmology is not receiving referrals right now.' }), warn),
       onSnapshot(doc(db, 'reads', uid), x => setReads(x.data() || {}), warn),
@@ -242,7 +246,7 @@ function Main({ user }) {
         : query(refs, where('participants', 'array-contains', uid), orderBy('updated', 'desc'), limit(300)), x => setMine(docsMap(x)), warn)
     ];
     // ponytail: Practice patients = open + last 14 days; older ones through "Search all history"
-    if (me.role !== 'referrer') subs.push(onSnapshot(query(refs, or(where('status', '==', 'sent'), where('updated', '>=', Date.now() - 14 * 864e5))), x => setPrac(docsMap(x)), warn));
+    if (me.role !== 'referrer') subs.push(onSnapshot(query(refs, or(where('status', '==', 'sent'), where('updated', '>=', Math.floor(Date.now() / 864e5) * 864e5 - 14 * 864e5))), x => { setListErr(''); setPrac(docsMap(x)); }, warn));
     if (admin) subs.push(onSnapshot(query(collection(db, 'users'), where('status', '==', 'pending')), x => setPendingN(x.size), warn));
     onPush = p => { if (!document.hidden) buzz(p.urgent); };
     initPush().catch(e => console.warn('push', e));
@@ -252,14 +256,14 @@ function Main({ user }) {
   // "delivered" ticks for the sender: my phone has received their latest message
   useEffect(() => {
     if (!mine) return;
-    for (const x of mine.values()) {
+    const onCall = status && status.oncall && status.oncall.id === uid;
+    for (const x of [...mine.values(), ...(onCall ? [...prac.values()].filter(y => y.status === 'sent') : [])]) {
       const k = x.id + ':' + x.lastMsgAt;
-      if (x.lastMsgAt && x.lastFromId !== uid && x.lastMsgAt > ((x.deliveredBy || {})[uid] || 0) && !sentDelivered.current.has(k)) {
-        sentDelivered.current.add(k);
-        updateDoc(doc(db, 'referrals', x.id), { ['deliveredBy.' + uid]: Date.now() }).catch(() => {});
-      }
+      if (x.id === openId || !x.lastMsgAt || x.lastFromId === uid || x.lastMsgAt <= ((x.deliveredBy || {})[uid] || 0) || sentDelivered.current.has(k)) continue;
+      sentDelivered.current.add(k);
+      updateDoc(doc(db, 'referrals', x.id), { ['deliveredBy.' + uid]: Math.max(Date.now(), x.lastMsgAt) }).catch(() => {});
     }
-  }, [mine]);
+  }, [mine, prac, openId]);
 
   // the open chat: the referral and its messages, live; the patient's earlier referrals once (staff)
   useEffect(() => {
@@ -289,10 +293,12 @@ function Main({ user }) {
   // reading the open chat marks it read (and again when a new message arrives while you're looking)
   useEffect(() => {
     if (!raw || raw.id !== openId || document.hidden) return;
-    if ((raw.ref.lastMsgAt || raw.ref.created) > ((raw.ref.readBy || {})[uid] || 0)) markRead(openId, uid);
+    const upTo = raw.ref.lastMsgAt || raw.ref.created;
+    if (upTo > ((raw.ref.readBy || {})[uid] || 0)) markRead(openId, uid, upTo);
   }, [raw]);
   useEffect(() => {
-    const f = () => { if (!document.hidden && raw && raw.id === openId) markRead(openId, uid); };
+    const f = () => { const upTo = raw && (raw.ref.lastMsgAt || raw.ref.created);
+      if (!document.hidden && raw && raw.id === openId && upTo > ((raw.ref.readBy || {})[uid] || 0)) markRead(openId, uid, upTo); };
     document.addEventListener('visibilitychange', f);
     return () => document.removeEventListener('visibilitychange', f);
   }, [raw, openId]);
@@ -307,7 +313,7 @@ function Main({ user }) {
     if (!d || !navigator.setAppBadge) return;
     const n = d.refs.filter(r => r.unread && !r.archived && (r.mine || d.me.role === 'referrer')).length;
     (n ? navigator.setAppBadge(n) : navigator.clearAppBadge()).catch(() => {});
-  }, [d && d.refs.filter(r => r.unread).length]);
+  }, [d && d.refs.filter(r => r.unread && !r.archived && (r.mine || d.me.role === 'referrer')).length]);
 
   // in-app alerts: new referral for the on-call doctor, new unread messages, red unanswered every 15 min
   useEffect(() => {
@@ -315,7 +321,7 @@ function Main({ user }) {
     const onCall = d.status.oncall && d.status.oncall.id === d.me.id;
     if (seen.current) {
       const fresh = d.refs.filter(r => !seen.current.has(r.id));
-      const newUnread = d.refs.some(r => r.unread && !unread.current[r.id] && seen.current.has(r.id));
+      const newUnread = d.refs.some(r => r.unread && (r.mine || d.me.role === 'referrer') && !unread.current[r.id] && seen.current.has(r.id));
       if ((onCall && fresh.length) || newUnread) buzz(fresh.some(r => r.triage === 'red'));
     }
     seen.current = new Set(d.refs.map(r => r.id));
@@ -349,7 +355,7 @@ function Main({ user }) {
     : hash === '#/me' ? html`<${Me} ...${props} />`
     : hash === '#/stats' ? html`<${Stats} ...${props} />`
     : html`<${List} ...${props} />`;
-  return html`<${Header} d=${d} hash=${hash} />${page}<${Viewer} />`;
+  return html`<${Header} d=${d} hash=${hash} />${listErr && html`<div class="alert" style="margin:8px 16px">${listErr}</div>`}${page}<${Viewer} />`;
 }
 
 function Header({ d, hash }) {
@@ -364,7 +370,7 @@ function Header({ d, hash }) {
       <a href="#/me" class=${'me-btn' + (hash === '#/me' ? ' on' : '')} aria-label="My profile" title="My profile"><${Avatar} u=${d.me} size=${36} /></a>
     </div>
     ${staff && html`<nav>
-      ${tab('', 'Referrals', d.refs.filter(r => r.unread).length)}
+      ${tab('', 'Referrals', d.refs.filter(r => r.unread && r.mine && !r.archived).length)}
       ${staff && tab('#/oncall', 'On call')}
       ${d.me.admin && tab('#/approvals', 'People', d.pending)}
       ${d.me.admin && tab('#/stats', 'Stats')}
@@ -450,7 +456,7 @@ function List({ d, sync }) {
       <h3 class="list-h">My referrals${n ? html` <b class="badge">${n}</b>` : ''}</h3>
       ${seg('arch', [[false, 'Active'], [true, 'Archived']])}
       ${refs.length ? refs.map(r => html`<${Item} key=${r.id} r=${r} onSwipe=${archive} />`)
-        : html`<p class="muted center empty">${p.arch ? 'Nothing archived.' : 'No referrals yet. Tap "New referral" to send your first one.'}</p>`}
+        : html`<p class="muted center empty">${p.arch ? 'Nothing archived.' : d.refs.length ? 'No active referrals. Archived ones are under Archived.' : 'No referrals yet. Tap "New referral" to send your first one.'}</p>`}
       <p class="muted center"><small>Swipe a referral left to archive it.</small></p>
     </main>`;
   }
@@ -482,7 +488,7 @@ function List({ d, sync }) {
           ${sel('doc', 'Doctor', [['', 'Everyone'], ...docs.map(x => [x, x.split(' (')[0]])])}
           ${sel('sort', 'Sort', [['triage', 'Triage, then oldest'], ['newest', 'Newest first'], ['oldest', 'Oldest first'], ['activity', 'Last activity']])}
         </div>`}
-    <small class="muted">${refs.length} referral${refs.length === 1 ? '' : 's'}${older ? ' (all history)' : p.tab === 'practice' ? ' (open + last 60 days)' : ''}</small>
+    <small class="muted">${refs.length} referral${refs.length === 1 ? '' : 's'}${older ? ' (all history)' : p.tab === 'practice' ? ' (open + last 14 days)' : ''}</small>
     ${refs.length ? refs.map(r => html`<${Item} key=${r.id} r=${r} onSwipe=${p.tab === 'mine' ? archive : null} />`)
       : html`<p class="muted center">${p.tab === 'mine' ? (p.arch ? 'Nothing archived.' : 'No active referrals you are involved in.') : 'No referrals match.'}</p>`}
   </main>`;
@@ -542,7 +548,15 @@ async function fileUrl(path) {
   fileCache.set(path, u);
   return u;
 }
-const forgetFiles = () => { try { caches.delete(FILES); localStorage.removeItem('last'); } catch (e) {} };   // on log out: no patient data left on the phone
+const forgetFiles = () => { try { caches.delete(FILES); ['last', 'token', 'pushToken'].forEach(k => localStorage.removeItem(k)); } catch (e) {} };
+// log out: photos, the offline copy of the database and list settings are wiped from this phone
+async function logOut() {
+  forgetFiles();
+  try { sessionStorage.clear(); } catch (e) {}
+  await signOut(auth).catch(() => {});
+  try { await terminate(db); await clearIndexedDbPersistence(db); } catch (e) {}
+  location.hash = ''; location.reload();
+}
 const APP_JS = (document.querySelector('script[src*="app.js"]') || {}).src || location.href;
 const kitUrl = k => new URL('kit/' + k + '.jpg', APP_JS).href;   // toolkit pictures (kit/ folder)
 function Att({ f }) {
@@ -562,8 +576,9 @@ function Att({ f }) {
   return html`<a class="att" href=${url} target="_blank">📄 ${f.name}</a>`;
 }
 
-let staffList = null;   // GSH staff for hand over / add people / @mentions: fetched once per visit
-const getStaff = () => staffList || (staffList = api('listStaff').then(x => x.staff).catch(e => { staffList = null; throw e; }));
+let staffList = null, staffAt = 0;   // GSH staff for hand over / add people / @mentions
+const getStaff = () => (staffList && Date.now() - staffAt < 60e3) ? staffList
+  : (staffAt = Date.now(), staffList = api('listStaff').then(x => x.staff).catch(e => { staffList = null; throw e; }));
 const short = name => name.replace(/ \([^)]*\)$/, '');   // "Saib X (Registrar)" -> "Saib X"
 const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 function People({ d, t, act, sync }) {
@@ -691,7 +706,7 @@ function Thread({ d, id, t, setT, sync }) {
     setPanel(''); setPending(p => [...p, m]);
     setOver({ id: r.id, status: action === 'accept' ? 'accepted' : 'advised', apptDate: apptDate.getTime(), clinic: f.clinic });
     api(action, { id: r.id, ...f, rid: m.id })
-      .then(() => setPending(p => p.filter(x => x.id !== m.id)))
+      .then(() => setTimeout(() => setPending(p => p.filter(x => x.id !== m.id)), 5000))   // the live copy replaces it first
       .catch(er => { setPending(p => p.filter(x => x.id !== m.id)); setOver(null); alert(er.message); });
   };
   const apptDate = new Date(ad.y, ad.m, ad.d), today0 = new Date(new Date().toDateString());
@@ -754,7 +769,7 @@ function Thread({ d, id, t, setT, sync }) {
         <dt>Questions</dt><dd class="pre"><b>${r.questions}</b></dd>
         <dt>Referred by</dt><dd>${r.referrer}, ${r.referrerInstitution} · ${tel(r.referrerPhone)}<br /><small>${fmt(r.created)}</small></dd>
         ${r.assignee && html`<dt>GSH doctor</dt><dd>${r.assignee} · ${tel(r.assigneePhone)}</dd>`}
-        ${r.status === 'accepted' && html`<dt>Appointment</dt><dd><b>${new Date(r.apptDate).toLocaleDateString('en-ZA', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })}, ${r.clinic}</b></dd>`}
+        ${r.status === 'accepted' && html`<dt>Appointment</dt><dd><b>${new Date(r.apptDate).toLocaleDateString('en-ZA', { timeZone: TZ, weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })}, ${r.clinic}</b></dd>`}
       </dl>
       <div class="atts">${r.files.map(f => html`<div class="thumb">${f.eye && html`<small><b>${f.eye === 'R' ? 'Right eye' : 'Left eye'}</b></small>`}<${Att} f=${f} /></div>`)}</div>
     </details>
@@ -822,7 +837,7 @@ function NewReferral({ d, sync }) {
   const [subOpen, setSubOpen] = useState(false);   // suburb drop-down
   const [openTri, setOpenTri] = useState(null), [vaTest, setVaTest] = useState(null);   // openTri null = open the chosen colour
   const sendId = useRef('ref' + Date.now().toString(36));   // same id on every Send tap: a referral is only ever saved once
-  const loaded = useRef(false), focusEl = useRef(el => el && el.focus()).current;   // stable ref: focuses once when the box appears
+  const loaded = useRef(false), sending = useRef(false), saveT = useRef(null), focusEl = useRef(el => el && el.focus()).current;   // stable ref: focuses once when the box appears
   useEffect(() => {
     draftGet().then(r => { setData(r.data || { files: [], step: 0 }); setStartedAt(r.startedAt || null); });
     drainage().then(setDrain);
@@ -830,7 +845,8 @@ function NewReferral({ d, sync }) {
   useEffect(() => {   // autosave the draft to the cloud
     if (!data) return;
     if (!loaded.current) { loaded.current = true; return; }
-    const t = setTimeout(() => draftSave(data).then(r => { setStartedAt(r.startedAt); setSaved('Draft saved ' + fmt(Date.now())); })
+    if (sending.current) return;
+    const t = saveT.current = setTimeout(() => !sending.current && draftSave(data).then(r => { setStartedAt(r.startedAt); setSaved('Draft saved ' + fmt(Date.now())); })
       .catch(() => setSaved('⚠ Draft not saved yet (no signal?). It retries when you type.')), 1200);
     return () => clearTimeout(t);
   }, [data]);
@@ -846,7 +862,7 @@ function NewReferral({ d, sync }) {
       <button class="btn alt" onClick=${() => draftDiscard().then(() => go(''))}>Discard draft</button>`}</main>`;
 
   const me = d.me, step = data.step || 0;
-  const set = k => e => { if (k === errField) { setErrField(''); setErr(''); } setData({ ...data, [k]: e.target.value }); };
+  const set = k => e => { const v = e.target.value; if (k === errField) { setErrField(''); setErr(''); } setData(x => ({ ...x, [k]: v })); };
   const show = ([msg, field]) => {   // msg + the box it is about; jumps to that step
     const s = stepOf(field);
     setErr(STEPS[s] + ' › ' + msg); setErrField(field);
@@ -897,13 +913,14 @@ function NewReferral({ d, sync }) {
     const firstBad = checks.map(c => c()).find(Boolean);
     if (firstBad) return show(firstBad);
     setErr(''); setErrField(''); setBusy('Sending…');
+    sending.current = true; clearTimeout(saveT.current);   // no autosave after this: a sent referral never comes back as a draft
     try {
       const r = await api('submitReferral', { data: { ...data, idNumber: data.noId ? '' : data.idNumber, facility: routes.join(' or ') }, rid: sendId.current });
       go('#/r/' + r.id);
-    } catch (x) { x.field ? show([x.message, x.field]) : setErr(x.message); setBusy(''); }
+    } catch (x) { sending.current = false; x.field ? show([x.message, x.field]) : setErr(x.message); setBusy(''); }
   };
   const openC = openTri === null ? data.triage : openTri;
-  const pick = (c, reason, other) => { setData({ ...data, triage: c, reason, otherDx: other }); if (!other) setOpenTri(''); };
+  const pick = (c, reason, other) => { setData(x => ({ ...x, triage: c, reason, otherDx: other })); if (!other) setOpenTri(''); if (['triage', 'reason'].includes(errField)) { setErrField(''); setErr(''); } };
   const F = (label, k, attrs = {}, hint) => html`<label class=${fc(k)} id=${'f-' + k}><span>${label}${attrs.required ? ' *' : ''}</span>
     ${attrs.rows ? html`<textarea ...${attrs} value=${val(k)} onInput=${set(k)}></textarea>` : html`<input ...${attrs} value=${val(k)} onInput=${set(k)} />`}
     ${E(k)}${hint && html`<small>${hint}</small>`}</label>`;
@@ -938,7 +955,7 @@ function NewReferral({ d, sync }) {
           ${idInfo && (idInfo.error
             ? html`<small class=${val('idNumber').replace(/\s/g, '').length < 13 ? 'muted' : 'red-t'}>${idInfo.error}</small>`
             : !E('idNumber') && html`<small class="idok">✓ Born <b>${idInfo.dobText}</b> · <b>${idInfo.ageText}</b> · <b>${idInfo.sex}</b> · ${idInfo.citizenship}<br />Check this matches the patient.</small>`)}${E('idNumber')}</label>`
-        : html`<label class=${fc('dob')} id="f-dob"><span>Date of birth *</span><input type="date" required max=${new Date().toISOString().slice(0, 10)} value=${val('dob')} onInput=${set('dob')} />
+        : html`<label class=${fc('dob')} id="f-dob"><span>Date of birth *</span><input type="date" required max=${saDay(Date.now())} value=${val('dob')} onInput=${set('dob')} />
             ${dobAge && html`<small>Age: <b>${dobAge.text}</b></small>`}${E('dob')}</label>
           ${F('Reason there is no ID number', 'noIdReason', { required: true })}
           <label class=${fc('foreigner')} id="f-foreigner"><span>Foreign national? *</span><select onChange=${set('foreigner')} required>
@@ -1222,7 +1239,7 @@ function OnCall({ d, sync }) {
 
     ${(isMe || cons) && html`<form class="card" onSubmit=${form('handover')}>
       <h3>${isMe ? 'Hand over to a colleague' : 'Put someone on call'}</h3>
-      <select name="toId" required><option value="">Choose colleague…</option>${receivers.map(s => html`<option value=${s.id}>${s.name}</option>`)}</select>
+      <select name="toId" required><option value="">Choose colleague…</option>${receivers.filter(s => !st.oncall || s.id !== st.oncall.id).map(s => html`<option value=${s.id}>${s.name}</option>`)}</select>
       <button class="btn" disabled=${busy}>${isMe ? 'Hand over' : 'Set on call'}</button>
     </form>`}
 
@@ -1323,7 +1340,7 @@ function Stats() {
   const now = Date.now(), from = range ? now - range * 864e5 : Math.min(now, ...data.refs.map(r => r.created));
   const R = data.refs.filter(r => r.created >= from);
   const resp = R.filter(r => r.firstResponseAt);
-  const days = Math.max(1, (now - from) / 864e5);
+  const days = Math.max(7, (now - Math.max(from, Math.min(now, ...R.map(r => r.created)))) / 864e5);   // at least a week, so a short span isn't inflated
   const tri = Object.fromEntries(TRIAGE.map(c => [c, R.filter(r => r.triage === c)]));
   const inTarget = c => tri[c].filter(r => r.firstResponseAt && TARGET_MIN[c] && respMin(r) <= TARGET_MIN[c]).length;
   const offline = R.filter(r => /^Nobody/.test(r.oncall || ''));
@@ -1408,7 +1425,7 @@ function Stats() {
     <section class="card"><h3>Patients</h3>
       <h4>Sex</h4><${Bars} rows=${tally(R.filter(r => r.sex), 'sex')} total=${R.length} />
       <h4>Age at referral</h4><${Bars} rows=${[['Under 2', 0, 2], ['2-17', 2, 18], ['18-39', 18, 40], ['40-59', 40, 60], ['60-79', 60, 80], ['80+', 80, 200]].map(([k, a, b]) =>
-        [k, R.filter(r => r.dob && (y => y >= a && y < b)(ageOn(new Date(r.dob), new Date(r.created)).years)).length])} total=${R.length} /></section>
+        [k, R.filter(r => r.ageY != null && r.ageY >= a && r.ageY < b).length])} total=${R.length} /></section>
     <section class="card"><h3>Referring facility</h3><${Bars} rows=${topN(tally(R, 'institution'), 15)} total=${R.length} /></section>
     <section class="card"><h3>Referrer profession</h3><${Bars} rows=${tally(R, 'profession')} total=${R.length} /></section>
     <section class="card"><h3>Top diagnoses</h3><${Bars} rows=${topN(tally(R, 'reason'), 15)} total=${R.length} /></section>
@@ -1436,7 +1453,7 @@ function Stats() {
       </div>
       <h4>Referrers by profession</h4><${Bars} rows=${tally(data.users.filter(u => u.role === 'referrer'), 'profession')} />
     </section>
-    <p class="muted"><small>The full data is in the Google Sheet (Referrals tab): File > Download > Microsoft Excel for your own analysis.</small></p>
+    <p class="muted"><small>A copy is written to the Google Sheet every night (Export Referrals, Export Messages, Export Users, Export Log tabs): File > Download > Microsoft Excel for your own analysis.</small></p>
   </main>`;
 }
 
@@ -1483,7 +1500,7 @@ function Approvals({ d, sync }) {
 
 // ---------- me ----------
 
-// Profile photo or initials; photos are private Drive files, fetched once and cached like attachments.
+// Profile photo or initials; photos are private Firebase Storage files, fetched once and cached like attachments.
 function Avatar({ u, size = 36 }) {
   const [url, setUrl] = useState(u.photo ? fileCache.get(u.photo) : null);
   useEffect(() => {
@@ -1506,7 +1523,7 @@ async function squarePhoto(file) {
 function Me({ d, sync }) {
   const u = d.me, [edit, setEdit] = useState(false), [busy, setBusy] = useState('');
   if (edit) return html`<main><${ProfileForm} me=${u} onCancel=${() => setEdit(false)} onDone=${async () => { await sync(true); setEdit(false); }} /></main>`;
-  const logout = async () => { forgetFiles(); location.hash = ''; await signOut(auth); };
+  const logout = logOut;
   const photo = async e => {
     const f = e.target.files[0]; e.target.value = '';
     if (!f) return;
@@ -1646,11 +1663,9 @@ function Auth() {
   const signup = submit(async f => {
     if (f.password !== f.password2) throw new Error('Passwords do not match');
     const profile = profileOf(f, staff);
-    const cred = await createUserWithEmailAndPassword(auth, f.email.trim(), f.password);
-    sendEmailVerification(cred.user, { url: APP_HOME }).catch(() => {});
     try { localStorage.setItem('pendingProfile', JSON.stringify(profile)); } catch (e) {}
-    await api('completeSignup', profile);
-    try { localStorage.removeItem('pendingProfile'); } catch (e) {}
+    const cred = await createUserWithEmailAndPassword(auth, f.email.trim(), f.password);
+    await sendEmailVerification(cred.user, { url: APP_HOME }).catch(() => {});   // the profile is saved once the email is confirmed
   });
   const reset = submit(async f => {
     const who = f.email.trim();
@@ -1704,8 +1719,8 @@ function Verify({ user }) {
     <b>Confirm your email</b>
     <p>We emailed a link to <b>${user.email}</b>. Tap it, then come back here.</p>
     <button class="btn big" disabled=${busy} onClick=${check}>I've confirmed it</button>
-    <div class="row"><button type="button" class="link" onClick=${() => sendEmailVerification(user, { url: APP_HOME }).then(() => setMsg('Sent again.' + SPAM_TIP)).catch(e => setMsg(authMsg(e)))}>Send the email again</button>
-      <button type="button" class="link" onClick=${() => signOut(auth)}>Log out</button></div>
+    <div class="row"><button type="button" class="link" onClick=${() => sendEmailVerification(user, { url: APP_HOME }).then(() => setMsg('Sent again.' + SPAM_TIP)).catch(e => setMsg(/too-many/.test(e.code || '') ? 'An email was sent a moment ago. Wait a few minutes before asking again.' + SPAM_TIP : authMsg(e)))}>Send the email again</button>
+      <button type="button" class="link" onClick=${logOut}>Log out</button></div>
   </div>${msg && html`<div class="alert">${msg}</div>`}</${AuthShell}>`;
 }
 
@@ -1729,7 +1744,7 @@ function CompleteProfile({ user }) {
     <p><b>Finish your account</b><br /><small class="muted">${user.email}</small></p>
     <${ProfileFields} staff=${staff} setStaff=${setStaff} prof=${prof} setProf=${setProf} />
     <button class="btn big" disabled=${busy}>Save</button>
-    <button type="button" class="link" onClick=${() => signOut(auth)}>Log out</button>
+    <button type="button" class="link" onClick=${logOut}>Log out</button>
   </form>${msg && html`<div class="alert">${msg}</div>`}</${AuthShell}>`;
 }
 
@@ -1738,7 +1753,7 @@ function Waiting({ me }) {
   return html`<${AuthShell}><div class="card">
     ${me.status === 'pending' ? html`<b>Account awaiting approval</b><p>A GSH Ophthalmology consultant needs to approve your staff account. This page opens EyeLink by itself once you're approved.</p>`
       : html`<b>This account is not active</b><p>Contact GSH Ophthalmology if you think this is a mistake.</p>`}
-    <button type="button" class="link" onClick=${() => signOut(auth)}>Log out</button>
+    <button type="button" class="link" onClick=${logOut}>Log out</button>
   </div><${Support} me=${null} /></${AuthShell}>`;
 }
 

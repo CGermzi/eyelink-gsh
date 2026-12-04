@@ -3,7 +3,9 @@ rules_version = '2';
 // role / active / admin come from custom claims set by the function, so no extra reads are needed.
 service cloud.firestore {
   match /databases/{db}/documents {
-    function ok() { return request.auth != null && request.auth.token.email_verified == true && request.auth.token.active == true; }
+    // signed in, email confirmed, and still active right now (a removed account loses access at once, not when its token expires)
+    function ok() { return request.auth != null && request.auth.token.email_verified == true && request.auth.token.active == true
+      && get(/databases/$(db)/documents/users/$(request.auth.uid)).data.status == 'active'; }
     function staff() { return ok() && request.auth.token.role != 'referrer'; }
     function mine(uid) { return ok() && request.auth.uid == uid; }
 
@@ -19,7 +21,8 @@ service cloud.firestore {
       allow update: if (staff() || (ok() && resource.data.referrerId == request.auth.uid))
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readBy', 'deliveredBy'])
         && request.resource.data.readBy.diff(resource.data.readBy).affectedKeys().hasOnly([request.auth.uid])
-        && request.resource.data.deliveredBy.diff(resource.data.deliveredBy).affectedKeys().hasOnly([request.auth.uid]);
+        && request.resource.data.deliveredBy.diff(resource.data.deliveredBy).affectedKeys().hasOnly([request.auth.uid])
+        && request.resource.data.readBy.get(request.auth.uid, 0) is int && request.resource.data.deliveredBy.get(request.auth.uid, 0) is int;
 
       // staff notes (vis == 'staff') are never readable by the referrer
       match /messages/{m} {
@@ -34,8 +37,8 @@ service cloud.firestore {
     // a referral being typed; a new one can only be started while GSH is receiving (then it may be sent within 24 h)
     match /drafts/{uid} {
       allow read, delete: if mine(uid);
-      allow create: if mine(uid) && request.resource.data.startedAt is int
-        && math.abs(request.resource.data.startedAt - request.time.toMillis()) < 120000
+      allow create: if mine(uid) && (request.resource.data.startedAt == request.time   // the server's clock (new app)
+          || (request.resource.data.startedAt is int && math.abs(request.resource.data.startedAt - request.time.toMillis()) < 120000))
         && get(/databases/$(db)/documents/config/status).data.online == true;
       allow update: if mine(uid) && request.resource.data.startedAt == resource.data.startedAt;
     }

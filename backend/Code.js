@@ -34,6 +34,8 @@ function doPost(e) {
   var out;
   try {
     var r = JSON.parse(e.postData.contents);
+    // EyeLink runs on Firebase now: this script only serves the Firebase bridge (LEGACY_API = the old tests only)
+    if (r.action !== 'bridge' && !prop_('LEGACY_API')) throw new Error('EyeLink has moved. Close the app completely and open it again.');
     schema_();
     if (PUBLIC[r.action]) out = PUBLIC[r.action](r);
     else if (AUTHED[r.action]) { var u = auth_(r.token); out = r.rid && ONCE[r.action] ? once_(r, u) : AUTHED[r.action](r, u); }
@@ -892,6 +894,7 @@ function thumbs_() {
 }
 
 function tick() {
+  if (!prop_('LEGACY_API')) return;   // retired: Firebase's own tick does on call / RED escalation now (no double notifications)
   thumbs_();
   var p = PropertiesService.getScriptProperties(), now = new Date(), hours = inHours(now, setting_('extra_holidays')), today = ymd(now);
   if (hours && p.getProperty('rosterDay') !== today) {

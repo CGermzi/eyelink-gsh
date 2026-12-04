@@ -26,7 +26,12 @@ const DEFAULT_SETTINGS = {
 };
 
 // ---------- small helpers ----------
-const clean = (s, max) => String(s == null ? '' : s).trim().slice(0, max || 300);
+const clean = (s, max) => String(s == null || typeof s === 'object' ? '' : s).trim().slice(0, max || 300);   // objects/arrays never become text
+const sid = x => typeof x === 'string' && /^[\w-]{1,128}$/.test(x) ? x : '';   // a document id: anything else is "not found"
+const arr = x => Array.isArray(x) ? x : [];
+const isRole = x => typeof x === 'string' && Object.prototype.hasOwnProperty.call(ROLES, x);
+const isKit = x => typeof x === 'string' && Object.prototype.hasOwnProperty.call(KIT, x);
+const isOwner = u => !!env('OWNER_EMAIL') && u.email === normEmail(env('OWNER_EMAIL'));
 const normEmail = e => { e = String(e || '').trim().toLowerCase(); return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e) ? e : ''; };
 const fail = (msg, code) => { throw new HttpsError(code || 'failed-precondition', msg); };
 const bad = (msg, field) => { throw new HttpsError('invalid-argument', msg, { field }); };
@@ -38,6 +43,8 @@ const ymd = t => { const d = sast(t); return d.getUTCFullYear() + '-' + ('0' + (
 const dateText = t => sast(t).toLocaleDateString('en-ZA', { timeZone: 'UTC', weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
 const isAdmin = u => u.role === 'consultant' || (!!env('OWNER_EMAIL') && u.email === normEmail(env('OWNER_EMAIL')));
 const R = id => db.collection('referrals').doc(id);
+const newRefId = () => { const s = sast(); return 'R' + String(s.getUTCFullYear()).slice(2) + ('0' + (s.getUTCMonth() + 1)).slice(-2) + ('0' + s.getUTCDate()).slice(-2) + '-' + hex(2).toUpperCase(); };
+const invKey = x => String(x || '').toLowerCase().replace(/[^a-z]/g, '');   // invite surnames compare on letters only
 
 async function log(action, by, target, reason) {
   await db.collection('log').add({ ts: Date.now(), action, byId: by ? by.id : '', by: by ? displayName(by) : 'system',
@@ -64,6 +71,7 @@ async function limit(key, n, ms, msg) {
 // ---------- users ----------
 const ucache = new Map();   // short-lived: names/phones of other people
 async function user(id, fresh) {
+  id = sid(id);
   if (!id) return null;
   const c = ucache.get(id);
   if (!fresh && c && Date.now() - c.at < 20e3) return c.u;
@@ -75,6 +83,10 @@ const pub = u => ({ id: u.id, name: displayName(u), first: u.name, surname: u.su
   profession: u.profession, hpcsa: u.hpcsa, degree: u.degree, about: u.about, photo: u.photo, callMe: u.callMe, admin: isAdmin(u) });
 async function claims(u) {   // rules read these instead of the user document
   await fauth.setCustomUserClaims(u.id, { role: u.role, active: u.status === 'active', admin: isAdmin(u) });
+}
+async function phoneTaken(phone, uid) {
+  const q = await db.collection('users').where('phone', '==', phone).get();
+  return q.docs.some(d => d.id !== uid && ['active', 'pending'].includes(d.get('status')));
 }
 async function staffIds(onlyAdmins) {
   const q = await db.collection('users').where('staff', '==', true).where('status', '==', 'active').get();
@@ -131,7 +143,7 @@ async function push(uids, title, body, refId, urgent) {
     return Promise.all(res.responses.map(async (r, i) => {
       if (r.success) return 200;
       const code = r.error && r.error.code;
-      if (code === 'messaging/registration-token-not-registered' || code === 'messaging/invalid-registration-token')
+      if (['messaging/registration-token-not-registered', 'messaging/invalid-registration-token', 'messaging/invalid-argument'].includes(code))
         await db.doc('tokens/' + list[i].uid).update({ list: FV.arrayRemove(list[i].t) });   // that phone/browser is gone
       else await noteOnce('push failed', code + ' ' + (r.error && r.error.message || ''));
       return code;
@@ -149,11 +161,12 @@ function access(ref, u, st) {
     parts, isPart, isOncall,
     message: u.role === 'referrer' ? ref.referrerId === u.id : u.role === 'consultant' || isPart || (RECEIVERS.includes(u.role) && isOncall && ref.status === 'sent'),
     intervene: u.role === 'consultant' && !isPart,
-    outcome: RECEIVERS.includes(u.role) && (isPart || isOncall || u.role === 'consultant')
+    outcome: RECEIVERS.includes(u.role) && (isPart || (isOncall && ref.status === 'sent') || u.role === 'consultant')
   };
 }
 async function loadRef(id, u) {
-  const d = await R(String(id || '')).get();
+  if (!sid(id)) fail('Referral not found', 'not-found');
+  const d = await R(id).get();
   if (!d.exists || !canView(u, d.data())) fail('Referral not found', 'not-found');
   return { id: d.id, ...d.data() };
 }
@@ -175,7 +188,7 @@ async function addMsg(ref, u, kind, text, files, extra) {
   if (u) batch.set(db.doc('reads/' + u.id), { [ref.id]: { r: now } }, { merge: true });
   await batch.commit();
   if (!u || kind === 'member') return;
-  const st = await status();
+  const st = extra.st || await status();
   const to = uniq([...(ref.participants || []), ref.referrerId, ref.assigneeId, ref.status === 'sent' && st.oncall ? st.oncall.id : ''])
     .filter(x => x !== u.id && !mentions.includes(x));
   await Promise.all([
@@ -186,11 +199,13 @@ async function addMsg(ref, u, kind, text, files, extra) {
 
 // uploaded files (Storage up/{uid}/{fileId}) become attachments; the referrer of that referral may then view them
 async function attach(ids, ref, u) {
-  return Promise.all((ids || []).slice(0, 20).map(async fid => {
-    fid = String(fid).replace(/[^\w-]/g, '');
+  return Promise.all(arr(ids).slice(0, 20).map(async fid => {
+    fid = sid(fid);
+    if (!fid) fail('Attachment not found');
     const f = bucket.file('up/' + u.id + '/' + fid);
     const [meta] = await f.getMetadata().catch(() => fail('Attachment not found'));
-    await db.doc('files/' + fid).set({ by: u.id, viewers: FV.arrayUnion(ref.referrerId) }, { merge: true });
+    const viewers = new Set(String((meta.metadata || {}).viewers || '').split(',').filter(Boolean));
+    if (ref.referrerId && !viewers.has(ref.referrerId)) { viewers.add(ref.referrerId); await f.setMetadata({ metadata: { viewers: [...viewers].join(',') } }); }
     return { path: f.name, name: (meta.metadata && meta.metadata.name) || fid, mime: meta.contentType || '' };
   }));
 }
@@ -229,6 +244,8 @@ async function history(ref) {
 const ONCE = { submitReferral: 1, sendMessage: 1, accept: 1, advise: 1, handOver: 1, addPeople: 1, leave: 1 };
 
 const PUBLIC = {
+  async ping() { return { ok: true }; },
+
   // in-app support form: works logged out too; the support address stays on the server
   async support(r) {
     need(r, ['name', 'contact', 'message']);
@@ -237,7 +254,8 @@ const PUBLIC = {
     await limit('support:all', 30, 3600e3, 'Too many messages. Try again in an hour.');
     const to = normEmail(await setting('support_email')) || normEmail(env('OWNER_EMAIL'));
     if (!to) fail('Support is not set up yet');
-    await mail(to, 'EyeLink GSH support: ' + clean(r.name, 80), 'From: ' + clean(r.name, 80) + '\nContact: ' + contact + '\nSigned in as: ' + clean(r.who, 120) + '\n\n' + clean(r.message, 3000), normEmail(contact));
+    if (!env('BRIDGE_URL')) fail('Support is not set up yet');
+    await bridge('mail', { to, subject: 'EyeLink GSH support: ' + clean(r.name, 80), replyTo: normEmail(contact), body: 'From: ' + clean(r.name, 80) + '\nContact: ' + contact + '\nSigned in as: ' + clean(r.who, 120) + '\n\n' + clean(r.message, 3000) });
     await log('support request', null, contact, '');
     return { ok: true };
   },
@@ -249,10 +267,11 @@ const PUBLIC = {
     await limit('login:' + p, 10, 900e3, 'Too many attempts. Wait 15 minutes or reset your password.');
     const q = (await db.collection('users').where('phone', '==', p).get()).docs.map(d => ({ id: d.id, ...d.data() }))
       .sort((a, b) => (b.status === 'active') - (a.status === 'active'));
-    if (!q.length) fail('Wrong email/cell number or password');
+    // the password check always runs (with a dummy address when the number is unknown), so the delay reveals nothing
     const res = await fetch('https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=' + WEB_API_KEY, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: q[0].email, password: String(r.password || ''), returnSecureToken: false }) });
-    if (!res.ok) fail('Wrong email/cell number or password');
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: q.length ? q[0].email : 'nobody-' + hex(6) + '@invalid.eyelink', password: String(r.password || '') || 'x', returnSecureToken: false }) });
+    if (!q.length || !res.ok) fail('Wrong email/cell number or password');
     return { email: q[0].email };
   },
 
@@ -261,9 +280,11 @@ const PUBLIC = {
     const p = normPhone(r.phone);
     if (!p) return { ok: true };
     await limit('reset:' + p, 3, 900e3);
-    const q = await db.collection('users').where('phone', '==', p).where('status', '==', 'active').limit(1).get();
-    if (!q.empty) await fetch('https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=' + WEB_API_KEY, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ requestType: 'PASSWORD_RESET', email: q.docs[0].get('email'), continueUrl: APP_URL }) });
+    const q = await db.collection('users').where('phone', '==', p).where('status', 'in', ['active', 'pending']).limit(1).get();
+    // always one call to Firebase (a dummy address when unknown), so the delay doesn't reveal whether the number has an account
+    await fetch('https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=' + WEB_API_KEY, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requestType: 'PASSWORD_RESET', email: q.empty ? 'nobody-' + hex(6) + '@invalid.eyelink' : q.docs[0].get('email'), continueUrl: APP_URL }) }).catch(() => {});
     return { ok: true };   // same answer either way: don't reveal who has accounts
   }
 };
@@ -273,22 +294,33 @@ const AUTHED = {
   async completeSignup(r, ctx) {
     const uid = ctx.uid, email = normEmail(ctx.email);
     if ((await db.doc('users/' + uid).get()).exists) return { ok: true };
-    // first login of someone from the old Sheet-based EyeLink: their profile (and approved role) comes from the Sheet
+    // first login of someone from the old Sheet-based EyeLink: their profile (and approved role) comes from the Sheet.
+    // legacyRole is ONLY ever set here, from the Sheet; anything the phone sends under that name is ignored.
+    let legacyRole = '';
     if (r.fromSheet) {
       const j = await bridge('legacyUser', { email }).catch(() => null);
       if (!j || !j.user) return { legacy: false };
-      r = { ...j.user, callMe: j.user.callMe || (j.user.name + ' ' + j.user.surname), legacyRole: j.user.role };
+      legacyRole = j.user.role;
+      r = { ...j.user, callMe: j.user.callMe || (j.user.name + ' ' + j.user.surname) };
     }
     const phone = normPhone(r.phone), staff = !!r.staffRole, owner = !!email && email === normEmail(env('OWNER_EMAIL'));
-    const cfg = (await db.doc('config/invites').get()).data() || {};
-    const key = x => String(x || '').toLowerCase().replace(/[^a-z]/g, '');
-    const inv = owner || !phone ? null : (cfg.list || []).find(x => !x.usedBy && x.phone === phone && key(x.surname) === key(r.surname)) || null;
-    const legacy = ROLES[r.legacyRole] || r.legacyRole === 'referrer' ? r.legacyRole : '';   // approved in the old EyeLink
+    // a pre-approved invite (cell + surname) is used up in the same transaction that finds it, so it can never approve two people
+    const invRef = db.doc('config/invites');
+    const inv = owner || !phone ? null : await db.runTransaction(async tx => {
+      const list = ((await tx.get(invRef)).data() || {}).list || [];
+      const i = list.findIndex(x => !x.usedBy && x.phone === phone && invKey(x.surname) === invKey(r.surname));
+      if (i < 0) return null;
+      list[i] = { ...list[i], usedBy: uid };
+      tx.update(invRef, { list });
+      return list[i];
+    });
+    const legacy = isRole(legacyRole) || legacyRole === 'referrer' ? legacyRole : '';   // approved in the old EyeLink (from the Sheet only)
     need(r, ['name', 'surname', 'callMe'].concat(staff || owner || inv || (legacy && legacy !== 'referrer') ? [] : ['institution', 'profession']));
     if (!phone) bad('Enter a valid cell number', 'phone');
-    if (staff && !inv && !ROLES[r.staffRole]) bad('Pick your role', 'staffRole');
+    if (staff && !inv && !isRole(r.staffRole)) bad('Pick your role', 'staffRole');
+    if (await phoneTaken(phone, uid)) bad('This cell number already belongs to another EyeLink account. Use Forgot password, or contact support.', 'phone');
     const u = { id: uid, created: Date.now(), email, name: clean(r.name), surname: clean(r.surname), callMe: clean(r.callMe, 40),
-      role: owner ? 'consultant' : legacy || (inv ? (ROLES[inv.role] ? inv.role : 'registrar') : staff ? r.staffRole : 'referrer'),
+      role: owner ? 'consultant' : legacy || (inv ? (isRole(inv.role) ? inv.role : 'registrar') : staff ? r.staffRole : 'referrer'),
       phone, hpcsa: clean(r.hpcsa), degree: clean(r.degree), about: clean(r.about, 1000), photo: '',
       approvedBy: legacy && legacy !== 'referrer' ? 'Moved from the previous EyeLink' : inv ? 'Pre-approved list' : '' };
     u.status = owner || legacy || inv || !staff ? 'active' : 'pending';
@@ -297,7 +329,13 @@ const AUTHED = {
     u.profession = u.staff ? '' : clean(r.profession);
     u.displayName = displayName(u);
     const { id, ...doc } = u;
-    await db.doc('users/' + uid).create(doc).catch(() => fail('This account already has a profile'));
+    await db.doc('users/' + uid).create(doc).catch(async () => {
+      if (inv) await db.runTransaction(async tx => {   // give the invite back: this login already had a profile
+        const list = ((await tx.get(invRef)).data() || {}).list || [];
+        tx.update(invRef, { list: list.map(x => x.usedBy === uid ? { ...x, usedBy: '' } : x) });
+      });
+      fail('This account already has a profile');
+    });
     await claims(u);
     if (inv) {
       await bridge('inviteUsed', { phone: inv.phone, surname: inv.surname, uid }).catch(e => noteOnce('invite mark failed', e.message));
@@ -315,11 +353,18 @@ const AUTHED = {
     const phone = normPhone(r.phone);
     need(r, ['name', 'surname'].concat(u.staff ? [] : ['institution', 'profession']));
     if (!phone) bad('Enter a valid cell number', 'phone');
-    const patch = { name: clean(r.name), surname: clean(r.surname), phone, hpcsa: clean(r.hpcsa), degree: clean(r.degree), about: clean(r.about, 1000), callMe: clean(r.callMe, 40) };
+    if (phone !== u.phone && await phoneTaken(phone, u.id)) bad('This cell number already belongs to another EyeLink account.', 'phone');
+    const patch = { name: clean(r.name), surname: clean(r.surname), phone, hpcsa: clean(r.hpcsa), degree: clean(r.degree), about: clean(r.about, 1000), callMe: r.callMe === undefined ? u.callMe || '' : clean(r.callMe, 40) };
     if (!u.staff) { patch.institution = clean(r.institution); patch.profession = clean(r.profession); }
     patch.displayName = displayName({ ...u, ...patch });
     await db.doc('users/' + u.id).update(patch);
     ucache.delete(u.id);
+    const mineRefs = await db.collection('referrals').where('participants', 'array-contains', u.id).get();
+    for (let i = 0; i < mineRefs.docs.length; i += 400) {   // the chat member lists show the new name
+      const b = db.batch();
+      mineRefs.docs.slice(i, i + 400).forEach(d => b.update(d.ref, { ['names.' + u.id]: patch.displayName }));
+      await b.commit();
+    }
     const st = await status();
     if (st.oncall && st.oncall.id === u.id) await setStatus({});   // on-call name/phone shown to everyone
     return { me: pub({ ...u, ...patch }) };
@@ -338,7 +383,7 @@ const AUTHED = {
   },
 
   async registerPush(r, u) {
-    const t = String(r.pushToken || '');
+    const t = clean(r.pushToken, 4096);
     if (!t) return { ok: true };
     const ref = db.doc('tokens/' + u.id), d = await ref.get(), list = d.exists ? d.get('list') || [] : [];
     if (list.includes(t)) return { ok: true };
@@ -364,7 +409,7 @@ const AUTHED = {
     if (pid && pid.error) bad('SA ID number: ' + pid.error, 'idNumber');
     if (!['Male', 'Female'].includes(d.sex)) bad("Choose the patient's sex", 'sex');
     if (pid && pid.sex !== d.sex) bad('The ID number belongs to a ' + pid.sex.toLowerCase() + ' but ' + d.sex.toLowerCase() + ' was chosen. Check the ID number or the sex.', 'sex');
-    const dob = new Date((pid ? pid.dob : String(d.dob || '')) + 'T00:00:00Z'), now = new Date();
+    const dob = new Date((pid ? pid.dob : String(d.dob || '')) + 'T00:00:00Z'), now = sast();   // SA date: a birthday counts from SA midnight
     if (isNaN(dob) || dob > now || ageOn(dob, now).years > 120) bad('Enter a valid date of birth', pid ? 'idNumber' : 'dob');
     if (!pid) {
       if (!d.noIdReason) bad('No ID number: give the reason', 'noIdReason');
@@ -375,18 +420,22 @@ const AUTHED = {
       if (!VA_OPTIONS.includes(d[k])) bad('Choose the visual acuity for the ' + side + ' eye', k);
       if (d[k] === 'Cannot assess' && !String(d[k + 'Note'] || '').trim()) bad('Say why the ' + side + ' eye VA cannot be assessed', k + 'Note');
     });
-    const isImg = f => /^image\//.test(f.mime || '');
-    if (!(d.eyeR || []).some(isImg)) bad('Add a close-up photo of the right eye', 'eyeR');
-    if (!(d.eyeL || []).some(isImg)) bad('Add a close-up photo of the left eye', 'eyeL');
+    const fileList = x => arr(x).filter(f => f && typeof f === 'object' && sid(f.id));
+    if (!fileList(d.eyeR).length) bad('Add a close-up photo of the right eye', 'eyeR');
+    if (!fileList(d.eyeL).length) bad('Add a close-up photo of the left eye', 'eyeL');
     if (!st.online) {   // a referral started while open may be finished within 24 h
       const dr = await db.doc('drafts/' + u.id).get();
-      if (!dr.exists || Date.now() - dr.get('startedAt') > 864e5) fail(st.message);
+      const started = dr.exists ? dr.get('startedAt') : null, ms = started && started.toMillis ? started.toMillis() : +started || 0;
+      if (!ms || Date.now() - ms > 864e5) fail(st.message);
     }
-    const s = sast(), id = 'R' + String(s.getUTCFullYear()).slice(2) + ('0' + (s.getUTCMonth() + 1)).slice(-2) + ('0' + s.getUTCDate()).slice(-2) + '-' + hex(2).toUpperCase();
+    let id = newRefId();
     const ref = { id, referrerId: u.id };
-    const tag = async (list, eye) => (await attach((list || []).map(f => f.id), ref, u)).map(f => eye ? { ...f, eye } : f);
-    const files = [...await tag(d.eyeR, 'R'), ...await tag(d.eyeL, 'L'), ...await tag(d.files)];
-    const oc = st.oncall, t = now.getTime();
+    const tag = async (list, eye) => (await attach(fileList(list).map(f => f.id), ref, u)).map(f => eye ? { ...f, eye } : f);
+    const files = (await Promise.all([tag(d.eyeR, 'R'), tag(d.eyeL, 'L'), tag(d.files)])).flat();
+    const isImg = f => /^image\//.test(f.mime);
+    if (!files.some(f => f.eye === 'R' && isImg(f))) bad('Add a close-up photo of the right eye', 'eyeR');
+    if (!files.some(f => f.eye === 'L' && isImg(f))) bad('Add a close-up photo of the left eye', 'eyeL');
+    const oc = st.oncall, t = Date.now();
     Object.assign(ref, {
       created: t, updated: t, triage: d.triage, status: 'sent',
       referrer: displayName(u), referrerInstitution: u.institution, referrerPhone: u.phone,
@@ -402,31 +451,35 @@ const AUTHED = {
       assigneeId: '', assignee: '', firstResponseAt: 0, escalatedAt: 0, lastMsgAt: 0, lastMsg: '', lastFromId: ''
     });
     const { id: _, ...doc } = ref;
-    await R(id).set(doc);
+    for (let i = 0; ; i++) {   // create() never overwrites: if this number exists already (1 in 65 536 per day), take another
+      try { await R(id).create(doc); break; }
+      catch (e) { if (e.code !== 6 || i > 4) throw e; id = ref.id = newRefId(); }
+    }
     await db.doc('drafts/' + u.id).delete();
-    await db.doc('reads/' + u.id).set({ [id]: { r: t } }, { merge: true });
     const auto = await setting('auto_reply');
     if (auto) await addMsg(ref, null, 'system', auto);
     const seen = await history(ref);
     if (seen.length) await addMsg(ref, null, 'staff', 'Same patient as ' + seen.length + ' earlier referral' + (seen.length > 1 ? 's' : '') + ': ' +
       seen.map(h => h.id + ' (' + dateText(h.created) + ')').join(', ') + '. See Patient referred before above the chat.');
+    const seenAt = Date.now();
+    await Promise.all([db.doc('reads/' + u.id).set({ [id]: { r: seenAt } }, { merge: true }), R(id).update({ ['readBy.' + u.id]: seenAt })]);
     await push(oc && oc.id !== u.id ? [oc.id] : [], TRIAGE_INFO[d.triage].label + ' referral', ref.reason, id, d.triage === 'red');
     return { id };
   },
 
   async sendMessage(r, u) {
-    const ref = await loadRef(r.id, u), st = await status(), a = access(ref, u, st);
+    const [ref, st] = await Promise.all([loadRef(r.id, u), status()]), a = access(ref, u, st);
     if (!a.message) fail('You can only message on referrals you are involved in');
     const text = clean(r.text, 5000), files = await attach(r.fileIds, ref, u);
-    if (KIT[r.kit] && u.role !== 'referrer') files.push({ kit: r.kit, name: KIT[r.kit].name, mime: 'image/jpeg' });
+    if (isKit(r.kit) && u.role !== 'referrer') files.push({ kit: r.kit, name: KIT[r.kit].name, mime: 'image/jpeg' });
     if (!text && !files.length) fail('Empty message');
-    const replyTo = /^[A-Za-z0-9]{6,30}$/.test(r.replyTo || '') ? r.replyTo : '';
+    const replyTo = sid(r.replyTo) && (await R(ref.id).collection('messages').doc(r.replyTo).get()).exists ? r.replyTo : '';
     // @mentions: referrers can mention people in the chat; staff can mention any GSH staff member, who is then added to the chat
-    const ment = (await Promise.all(uniq((r.mentions || []).slice(0, 10).map(String)).map(id => user(id))))
+    const ment = (await Promise.all(uniq(arr(r.mentions).filter(sid).slice(0, 10)).map(id => user(id))))
       .filter(x => x && x.id !== u.id && x.status === 'active' && (a.parts.includes(x.id) || (u.role !== 'referrer' && x.role !== 'referrer')));
     const added = ment.filter(x => !a.parts.includes(x.id));
     if (added.length) await members(ref, u, [...a.parts, u.id, ...added.map(x => x.id)], {}, displayName(u) + ' added ' + added.map(displayName).join(', ') + ' to the chat.', [], '');
-    await addMsg(ref, u, a.intervene ? 'intervention' : 'msg', text, files, { replyTo, mentions: ment.map(x => x.id), rid: clean(r.rid, 40) });
+    await addMsg(ref, u, a.intervene ? 'intervention' : 'msg', text, files, { replyTo, mentions: ment.map(x => x.id), rid: clean(r.rid, 40), st });
     return { ok: true };
   },
 
@@ -435,7 +488,7 @@ const AUTHED = {
     if (!access(ref, u, await status()).outcome) fail('Not allowed');
     need(r, ['apptDate', 'clinic']);
     const when = new Date(String(r.apptDate) + 'T00:00:00Z');
-    if (isNaN(when)) bad('Pick an appointment date', 'apptDate');
+    if (isNaN(when) || when.toISOString().slice(0, 10) !== String(r.apptDate)) bad('Pick an appointment date', 'apptDate');
     if (String(r.apptDate) < ymd()) bad('The appointment date is in the past', 'apptDate');
     const w = when.getTime() - 2 * 3600e3;   // midnight in South Africa
     await outcome(ref, u, { status: 'accepted', acceptedAt: Date.now(), apptDate: w, clinic: clean(r.clinic) },
@@ -491,7 +544,9 @@ const AUTHED = {
     const q = String(r.q || '').toLowerCase().trim();
     if (q.length < 2) return { refs: [] };
     const base = u.role === 'referrer' ? db.collection('referrals').where('referrerId', '==', u.id) : db.collection('referrals');
-    const hits = (await base.get()).docs.map(d => ({ id: d.id, ...d.data() })).filter(x =>
+    const LIST = ['created', 'updated', 'triage', 'status', 'patientName', 'patientSurname', 'idNumber', 'folderNumber', 'docNumber', 'reason', 'referrer', 'referrerId', 'referrerInstitution',
+      'assignee', 'assigneeId', 'participants', 'oncall', 'firstResponseAt', 'lastMsgAt', 'lastMsg', 'lastFromId', 'sex', 'age'];
+    const hits = (await base.select(...LIST).get()).docs.map(d => ({ id: d.id, ...d.data() })).filter(x =>
       [x.id, x.patientName + ' ' + x.patientSurname, x.idNumber, x.folderNumber, x.docNumber, x.referrer, x.referrerInstitution, x.reason].join(' ').toLowerCase().includes(q));
     // ponytail: reads every referral; add a search index (or per-year collections) if this gets slow
     return { refs: hits.sort((a, b) => b.updated - a.updated).slice(0, 50) };
@@ -553,7 +608,7 @@ const AUTHED = {
   },
   async approve(r, u) {
     if (!isAdmin(u)) fail('Consultants only');
-    if (!ROLES[r.role]) fail('Pick a role');
+    if (!isRole(r.role)) fail('Pick a role');
     const t = await user(r.id, true);
     if (!t || t.status !== 'pending') fail('Account not found');
     const patch = { status: 'active', role: r.role, staff: true, approvedBy: displayName(u) };
@@ -578,6 +633,7 @@ const AUTHED = {
     const t = await user(r.id, true);
     if (!t || t.status !== 'active') fail('Account not found');
     if (t.id === u.id) fail("You can't remove your own access");
+    if (isOwner(t)) fail("The owner's account can't be removed");
     await db.doc('users/' + t.id).update({ status: 'revoked' });
     await claims({ ...t, status: 'revoked' });
     await fauth.revokeRefreshTokens(t.id);
@@ -592,6 +648,7 @@ const AUTHED = {
     if (!isAdmin(u)) fail('Consultants only');
     const t = await user(r.id, true);
     if (!t || t.status !== 'active') fail('Account not found');
+    if (isOwner(t) && !isOwner(u)) fail("Only the owner can reset the owner's account");
     await log('recovery link', u, t, 'Given by phone');
     return { link: await fauth.generatePasswordResetLink(t.email, { url: APP_URL }), phone: t.phone, name: displayName(t) };
   },
@@ -599,12 +656,13 @@ const AUTHED = {
   // admin dashboard data: no patient identifiers
   async stats(r, u) {
     if (!isAdmin(u)) fail('Consultants only');
-    const [refs, logs, users] = await Promise.all([db.collection('referrals').get(), db.collection('log').orderBy('ts').get(), db.collection('users').get()]);
+    const [refs, logs, users] = await Promise.all([db.collection('referrals').select('created', 'triage', 'status', 'sex', 'dob', 'referrerInstitution', 'referrerId', 'facility', 'suburb', 'reason', 'oncall', 'assignee',
+      'firstResponseAt', 'acceptedAt', 'clinic', 'firstResponder', 'escalatedAt', 'vaRightNote', 'vaLeftNote').get(), db.collection('log').orderBy('ts').get(), db.collection('users').get()]);
     const byId = {};
     users.docs.forEach(d => { byId[d.id] = d.data(); });
     return {
       refs: refs.docs.map(d => { const x = d.data(); return {
-        created: x.created, triage: x.triage, status: x.status, sex: x.sex, dob: x.dob, institution: x.referrerInstitution, profession: (byId[x.referrerId] || {}).profession || '',
+        created: x.created, triage: x.triage, status: x.status, sex: x.sex, ageY: x.dob ? ageOn(new Date(x.dob), new Date(x.created + 2 * 3600e3)).years : null, institution: x.referrerInstitution, profession: (byId[x.referrerId] || {}).profession || '',
         facility: x.facility, suburb: x.suburb, reason: x.reason, oncall: x.oncall, assignee: x.assignee, firstResponseAt: x.firstResponseAt,
         acceptedAt: x.acceptedAt, clinic: x.clinic, firstResponder: x.firstResponder, escalatedAt: x.escalatedAt, vaTest: /EyeLink/.test(x.vaRightNote + ' ' + x.vaLeftNote) }; }),
       log: logs.docs.map(d => d.data()).filter(l => l.action !== 'viewed referral').map(l => ({ ts: l.ts, action: l.action, by: l.by, target: l.target, reason: l.reason })),
@@ -620,19 +678,29 @@ exports.api = onCall({ cors: [/^https:\/\/cgermzi\.github\.io$/, /^http:\/\/loca
     if (!Object.prototype.hasOwnProperty.call(AUTHED, a)) fail('Unknown action');
     if (!req.auth) throw new HttpsError('unauthenticated', 'AUTH');
     const tk = req.auth.token;
-    if (a === 'completeSignup') return await AUTHED.completeSignup(r, { uid: req.auth.uid, email: tk.email });
     if (!tk.email_verified) throw new HttpsError('permission-denied', 'VERIFY');   // tap the link in the email first
+    if (a === 'completeSignup') return await AUTHED.completeSignup(r, { uid: req.auth.uid, email: tk.email });
     const u = await user(req.auth.uid, true);
     if (!u) throw new HttpsError('failed-precondition', 'PROFILE');
     if (u.status === 'pending') throw new HttpsError('permission-denied', 'PENDING');
     if (u.status !== 'active') throw new HttpsError('unauthenticated', 'AUTH');
     if (ONCE[a] && r.rid) {
       const k = db.doc('once/' + u.id + '_' + clean(r.rid, 40).replace(/\W/g, ''));
-      const prev = await k.get();
-      if (prev.exists) return prev.get('out');
-      const out = await AUTHED[a](r, u);
-      await k.set({ at: Date.now(), out: out || {} });
-      return out;
+      let prev = await db.runTransaction(async tx => {
+        const d = await tx.get(k);
+        if (d.exists && (!d.get('busy') || Date.now() - d.get('at') < 120e3)) return d.data();
+        tx.set(k, { at: Date.now(), busy: true });
+        return null;
+      });
+      for (let i = 0; i < 40 && prev && prev.busy; i++) {   // the first copy is still saving: wait for its answer
+        await new Promise(ok => setTimeout(ok, 500));
+        const d = await k.get();
+        prev = d.exists ? d.data() : null;
+      }
+      if (prev && prev.busy) fail('Still saving your last request. Wait a minute and check before trying again.', 'aborted');
+      if (prev) return prev.out;
+      try { const out = await AUTHED[a](r, u); await k.set({ at: Date.now(), out: out || {} }); return out; }
+      catch (e) { await k.delete().catch(() => {}); throw e; }
     }
     return await AUTHED[a](r, u);
   } catch (e) {
@@ -672,7 +740,9 @@ async function refreshConfig() {
   const batch = db.batch();
   batch.set(db.doc('config/settings'), { values: j.settings || {}, at: Date.now() });
   batch.set(db.doc('config/roster'), { list: j.roster || [], at: Date.now() });
-  batch.set(db.doc('config/invites'), { list: (j.invites || []).map(x => ({ ...x, phone: normPhone(x.phone) || x.phone })), at: Date.now() });
+  // an invite used in Firebase but not yet marked in the Sheet stays used
+  const used = new Map((((await db.doc('config/invites').get()).data() || {}).list || []).filter(x => x.usedBy).map(x => [x.phone + '|' + invKey(x.surname), x.usedBy]));
+  batch.set(db.doc('config/invites'), { list: (j.invites || []).map(x => { const phone = normPhone(x.phone) || x.phone; return { ...x, phone, usedBy: x.usedBy || used.get(phone + '|' + invKey(x.surname)) || '' }; }), at: Date.now() });
   await batch.commit();
   scache = null;
 }
@@ -687,8 +757,11 @@ async function ensureCors() {
 }
 
 exports.tick = onSchedule({ schedule: 'every 5 minutes', timeZone: 'Africa/Johannesburg' }, async () => {
+  fetch('https://us-central1-eyelink-gsh.cloudfunctions.net/api', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"data":{"action":"ping"}}' }).catch(() => {});   // keep warm
   await ensureCors().catch(e => noteOnce('storage cors failed', e.message));
   await refreshConfig().catch(e => noteOnce('config refresh failed', e.message));
+  const cur = await status(), msg = cur.online ? '' : (cur.forced ? 'Referrals are paused: ' + cur.forced.reason + '. ' : '') + await setting('offline_message');
+  if (cur.message !== msg) await setStatus({});
   const now = Date.now(), today = ymd(now), meta = db.doc('meta/tick'), m = (await meta.get()).data() || {};
   if (inHours(now, await setting('extra_holidays')) && m.rosterDay !== today) {
     await meta.set({ rosterDay: today }, { merge: true });
@@ -702,31 +775,37 @@ exports.tick = onSchedule({ schedule: 'every 5 minutes', timeZone: 'Africa/Johan
     }
   }
   const st = await status();
-  if (!st.oncall) return;
   const reds = await db.collection('referrals').where('triage', '==', 'red').where('status', '==', 'sent').get();
+  let to = null;
   for (const d of reds.docs) {
     const x = d.data();
-    if (!x.firstResponseAt && now - (x.escalatedAt || x.created) >= RED_MS) {
-      await d.ref.update({ escalatedAt: now, updated: now });
-      await push([st.oncall.id], 'RED referral unanswered', x.reason + ' - waiting ' + Math.round((now - x.created) / 60000) + ' min', d.id, true);
-    }
+    const due = x.escalatedAt ? now - x.escalatedAt >= RED_MS - 60e3 : now - x.created >= RED_MS;
+    if (x.firstResponseAt || !due) continue;
+    to = to || (st.oncall ? [st.oncall.id] : await staffIds(true));   // nobody on call (e.g. sent from a draft): the consultants
+    await d.ref.update({ escalatedAt: now });
+    await push(to, 'RED referral unanswered', x.reason + ' - waiting ' + Math.round((now - x.created) / 60000) + ' min', d.id, true);
   }
 });
 
 // ---------- nightly: a readable copy in the Google Sheet (Export tabs) ----------
-exports.nightly = onSchedule({ schedule: '0 2 * * *', timeZone: 'Africa/Johannesburg', timeoutSeconds: 300 }, async () => {
-  const [refs, users] = await Promise.all([db.collection('referrals').get(), db.collection('users').get()]);
+exports.nightly = onSchedule({ schedule: '0 2 * * *', timeZone: 'Africa/Johannesburg', timeoutSeconds: 540, memory: '512MiB' }, async () => {
+  const [refs, users, logs] = await Promise.all([db.collection('referrals').get(), db.collection('users').get(), db.collection('log').orderBy('ts').get()]);
   const iso = t => t ? new Date(t).toISOString() : '';
-  const refCols = ['id', 'created', 'updated', 'triage', 'status', 'referrer', 'referrerInstitution', 'referrerPhone', 'patientName', 'patientSurname', 'idNumber', 'dob', 'sex', 'age',
-    'folderNumber', 'suburb', 'facility', 'reason', 'vaRight', 'vaLeft', 'assignee', 'acceptedAt', 'apptDate', 'clinic', 'advice', 'firstResponseAt', 'firstResponder', 'oncall', 'lastMsgAt', 'lastMsg'];
-  const times = ['created', 'updated', 'dob', 'acceptedAt', 'apptDate', 'firstResponseAt', 'lastMsgAt'];
+  const refCols = ['id', 'created', 'updated', 'triage', 'status', 'referrer', 'referrerInstitution', 'referrerPhone', 'patientName', 'patientSurname', 'idNumber', 'noIdReason', 'foreigner', 'docNumber',
+    'dob', 'sex', 'age', 'folderNumber', 'address', 'suburb', 'facility', 'occupation', 'patientPhone', 'reason', 'vaRight', 'vaRightNote', 'vaLeft', 'vaLeftNote', 'clinicalSummary', 'questions',
+    'assignee', 'assigneePhone', 'acceptedAt', 'apptDate', 'clinic', 'advice', 'firstResponseAt', 'firstResponder', 'escalatedAt', 'oncall', 'lastMsgAt', 'lastMsg', 'files'];
+  const times = ['created', 'updated', 'dob', 'acceptedAt', 'apptDate', 'firstResponseAt', 'escalatedAt', 'lastMsgAt'];
+  const cell = (x, k) => times.includes(k) ? iso(x[k]) : k === 'files' ? (x.files || []).map(f => f.name + (f.eye ? ' (' + f.eye + ')' : '')).join(', ') : x[k] == null ? '' : x[k];
   const userCols = ['email', 'displayName', 'name', 'surname', 'role', 'status', 'phone', 'institution', 'profession', 'hpcsa', 'created', 'approvedBy'];
   const msgs = [];
-  for (const d of refs.docs) (await d.ref.collection('messages').orderBy('ts').get()).docs.forEach(m => { const x = m.data(); msgs.push([d.id, iso(x.ts), x.sender, x.kind, x.text, (x.files || []).map(f => f.name).join(', ')]); });
+  const all = (await db.collectionGroup('messages').get()).docs
+    .sort((a, b) => a.ref.parent.parent.id.localeCompare(b.ref.parent.parent.id) || a.get('ts') - b.get('ts'));
+  all.forEach(m => { const x = m.data(); msgs.push([m.ref.parent.parent.id, iso(x.ts), x.sender, x.kind, x.text, (x.files || []).map(f => f.name).join(', ')]); });
   // ponytail: reads every message nightly; export only the last day's changes once this costs more than a few cents
   await bridge('export', { tabs: {
-    'Export Referrals': [refCols, ...refs.docs.map(d => { const x = { id: d.id, ...d.data() }; return refCols.map(k => times.includes(k) ? iso(x[k]) : x[k] == null ? '' : x[k]); })],
+    'Export Referrals': [refCols, ...refs.docs.map(d => { const x = { id: d.id, ...d.data() }; return refCols.map(k => cell(x, k)); })],
     'Export Messages': [['referral', 'time', 'sender', 'kind', 'text', 'files'], ...msgs],
-    'Export Users': [userCols, ...users.docs.map(d => { const x = d.data(); return userCols.map(k => k === 'created' ? iso(x[k]) : x[k] == null ? '' : x[k]); })]
+    'Export Users': [userCols, ...users.docs.map(d => { const x = d.data(); return userCols.map(k => k === 'created' ? iso(x[k]) : x[k] == null ? '' : x[k]); })],
+    'Export Log': [['time', 'action', 'by', 'target', 'reason'], ...logs.docs.map(d => { const l = d.data(); return [iso(l.ts), l.action, l.by, l.target, l.reason]; })]
   } });
 });

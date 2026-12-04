@@ -247,7 +247,7 @@ function Main({ user }) {
         : query(refs, where('participants', 'array-contains', uid), orderBy('updated', 'desc'), limit(300)), x => setMine(docsMap(x)), warn)
     ];
     // ponytail: Practice patients = open + last 14 days; older ones through "Search all history"
-    if (me.role !== 'referrer') subs.push(onSnapshot(query(refs, or(where('status', '==', 'sent'), where('updated', '>=', Math.floor(Date.now() / 864e5) * 864e5 - 14 * 864e5))), x => { setListErr(''); setPrac(docsMap(x)); }, warn));
+    if (me.role !== 'referrer') subs.push(onSnapshot(query(refs, or(where('status', '==', 'sent'), where('example', '==', true), where('updated', '>=', Math.floor(Date.now() / 864e5) * 864e5 - 14 * 864e5))), x => { setListErr(''); setPrac(docsMap(x)); }, warn));
     if (admin) subs.push(onSnapshot(query(collection(db, 'users'), where('status', '==', 'pending')), x => setPendingN(x.size), warn));
     onPush = p => { if (!document.hidden) buzz(p.urgent); };
     initPush().catch(e => console.warn('push', e));

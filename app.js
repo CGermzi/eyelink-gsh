@@ -28,7 +28,7 @@ async function api(action, data = {}) {
     const code = String(e.code || '').replace('functions/', ''), msg = e.message || '';
     if (code === 'unauthenticated') { logOut(); throw new Error('Please log in again.'); }
     if ((code === 'internal' && msg === 'internal') || code === 'unavailable' || code === 'deadline-exceeded')
-      throw new Error((DOING[action] || 'Contacting EyeLink') + ' failed: no answer from the EyeLink server (weak signal?). Nothing you typed is lost. Check your connection and try again.');
+      throw new Error((DOING[action] || 'Contacting EyeLink') + ' failed: no answer from the EyeLink server (weak signal?). Nothing you typed is lost. Check your connection and try again. If EyeLink keeps failing, email urgent referrals to gshophth@gmail.com (RED: phone the GSH switchboard, 021 404 9111).');
     throw Object.assign(new Error(msg), { field: e.details && e.details.field });
   }
 }

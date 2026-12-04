@@ -548,7 +548,7 @@ async function fileUrl(path) {
   fileCache.set(path, u);
   return u;
 }
-const forgetFiles = () => { try { caches.delete(FILES); ['last', 'token', 'pushToken'].forEach(k => localStorage.removeItem(k)); } catch (e) {} };
+const forgetFiles = () => { try { caches.delete(FILES); ['last', 'token', 'pushToken', 'pendingProfile'].forEach(k => localStorage.removeItem(k)); } catch (e) {} };
 // log out: photos, the offline copy of the database and list settings are wiped from this phone
 async function logOut() {
   forgetFiles();
@@ -640,7 +640,7 @@ function Thread({ d, id, t, setT, sync }) {
 
   // messages show at once with a clock; the server's answer replaces them (same request id, so a retry never doubles up)
   const post = m => api('sendMessage', { id: r.id, text: m.text, fileIds: m.files.filter(f => f.id).map(f => f.id), kit: m.kit, mentions: m.mentions, replyTo: m.replyTo, rid: m.id })
-    .then(res => { fresh(res); setPending(p => p.filter(x => x.id !== m.id)); })
+    .then(() => setTimeout(() => setPending(p => p.filter(x => x.id !== m.id)), 5000))   // the live copy replaces it first (no flicker)
     .catch(er => setPending(p => p.map(x => x.id === m.id ? { ...x, tick: 'failed', err: er.message } : x)));
   const send = e => {
     e.preventDefault();
@@ -934,7 +934,7 @@ function NewReferral({ d, sync }) {
         <dt>Name</dt><dd>${me.first} ${me.surname}</dd>
         <dt>Profession</dt><dd>${me.profession}</dd>
         <dt>Place of work</dt><dd>${me.institution}</dd>
-        <dt>Cell</dt><dd>${me.phone}</dd>
+        <dt>Cell</dt><dd>${showPhone(me.phone)}</dd>
         <dt>Email</dt><dd>${me.email}</dd>
         ${me.hpcsa && html`<dt>HPCSA</dt><dd>${me.hpcsa}</dd>`}
         ${me.degree && html`<dt>Qualification</dt><dd>${me.degree}</dd>`}
@@ -1200,7 +1200,7 @@ function ProfileForm({ me, onDone, onCancel }) {
     ${field('Surname', 'surname', me.surname, { required: true })}
     <label class="f"><span>What should others call you?</span><input name="callMe" maxlength="40" value=${me.callMe || ''} placeholder="e.g. Dr J Josephs, Mrs K Coetzee, or Kate" />
       <small class="muted">This is how your name appears to everyone in EyeLink. Leave empty to show ${me.first} ${me.surname}.</small></label>
-    ${field('Cell number', 'phone', me.phone, { type: 'tel', required: true })}
+    ${field('Cell number', 'phone', showPhone(me.phone), { type: 'tel', required: true })}
     ${!staff && html`
       ${field('Place of work', 'institution', me.institution, { required: true })}
       <label class="f"><span>Profession *</span><select name="profession" required onChange=${e => setProf(e.target.value)}>
@@ -1550,7 +1550,7 @@ function Me({ d, sync }) {
       <dl>
         <dt>Others call me</dt><dd>${short(u.name)}</dd>
         <dt>Email</dt><dd>${u.email}</dd>
-        <dt>Cell</dt><dd>${u.phone}</dd>
+        <dt>Cell</dt><dd>${showPhone(u.phone)}</dd>
         <dt>Place of work</dt><dd>${u.institution}</dd>
         ${u.profession && html`<dt>Profession</dt><dd>${u.profession}</dd>`}
         ${u.hpcsa && html`<dt>HPCSA</dt><dd>${u.hpcsa}</dd>`}
@@ -1663,7 +1663,7 @@ function Auth() {
   const signup = submit(async f => {
     if (f.password !== f.password2) throw new Error('Passwords do not match');
     const profile = profileOf(f, staff);
-    try { localStorage.setItem('pendingProfile', JSON.stringify(profile)); } catch (e) {}
+    try { localStorage.setItem('pendingProfile', JSON.stringify({ email: f.email.trim().toLowerCase(), profile })); } catch (e) {}
     const cred = await createUserWithEmailAndPassword(auth, f.email.trim(), f.password);
     await sendEmailVerification(cred.user, { url: APP_HOME }).catch(() => {});   // the profile is saved once the email is confirmed
   });
@@ -1728,7 +1728,7 @@ function Verify({ user }) {
 function CompleteProfile({ user }) {
   const [staff, setStaff] = useState(false), [prof, setProf] = useState(''), [msg, setMsg] = useState(''), [busy, setBusy] = useState(false), [ask, setAsk] = useState(false);
   useEffect(() => {
-    let p = null; try { p = JSON.parse(localStorage.getItem('pendingProfile')); } catch (e) {}
+    let p = null; try { const x = JSON.parse(localStorage.getItem('pendingProfile')); if (x && x.email === String(user.email || '').toLowerCase()) p = x.profile; } catch (e) {}   // only this account's own answers
     // the sign-up form's answers are still on this phone: finish with those; otherwise someone from the old EyeLink: bring their profile across
     (p ? api('completeSignup', p).then(() => { try { localStorage.removeItem('pendingProfile'); } catch (e) {} })
       : api('completeSignup', { fromSheet: true }).then(r => { if (r.legacy === false) setAsk(true); }))

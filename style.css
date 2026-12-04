@@ -230,3 +230,4 @@ img.att { cursor: zoom-in; } .example { background: none; border: 0; padding: 0;
 /* nobody on call: referrals still go through and wait (amber, not red) */
 .gsh.wait { background: #fff4e0; color: #7a4a00; } .gsh.wait .led { background: #e69500; }
 .alert.wait { background: #fff4e0; border-color: #f0c98a; color: #6b4200; }
+.alert.banner { margin: 8px 16px; font-weight: 600; }   /* Sheet > Settings > banner: shown on every screen */

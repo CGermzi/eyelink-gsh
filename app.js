@@ -360,7 +360,7 @@ function Main({ user }) {
     : hash === '#/me' ? html`<${Me} ...${props} />`
     : hash === '#/stats' ? html`<${Stats} ...${props} />`
     : html`<${List} ...${props} />`;
-  return html`<${Header} d=${d} hash=${hash} />${listErr && html`<div class="alert" style="margin:8px 16px">${listErr}</div>`}${page}<${Viewer} />`;
+  return html`<${Header} d=${d} hash=${hash} />${d.status.banner && html`<div class="alert wait banner">${withTel(d.status.banner)}</div>`}${listErr && html`<div class="alert" style="margin:8px 16px">${listErr}</div>`}${page}<${Viewer} />`;
 }
 
 function Header({ d, hash }) {
@@ -572,6 +572,18 @@ async function logOut() {
 }
 const APP_JS = (document.querySelector('script[src*="app.js"]') || {}).src || location.href;
 const kitUrl = k => new URL('kit/' + k + '.jpg', APP_JS).href;   // toolkit pictures (kit/ folder)
+// fail-safe: crashes on anyone's phone are reported to the server Log (5 per app start, each message once), so problems can be traced
+const VERSION = 'v' + (new URL(APP_JS).searchParams.get('v') || '?');
+const diag = () => VERSION + ' · ' + device() + ' · ' + location.hash + (lastError ? ' · last error: ' + lastError : '');
+let lastError = '', errSent = 0;
+const reportError = e => {
+  const m = String((e && (e.reason || e.error || e).message) || (e && e.reason) || (e && e.message) || e).slice(0, 300);
+  if (!m || m === lastError) return;
+  lastError = m;
+  if (auth.currentUser && errSent++ < 5) api('clientError', { message: m, where: VERSION + ' · ' + device() + ' · ' + location.hash }).catch(() => {});
+};
+addEventListener('error', reportError);
+addEventListener('unhandledrejection', reportError);
 function Att({ f }) {
   const path = f.path || f.local || '';
   const [url, setUrl] = useState(f.kit ? kitUrl(f.kit) : f.blobUrl || fileCache.get(path));
@@ -1623,7 +1635,7 @@ function Support({ me, open: start, onClose }) {
   const send = async e => {
     e.preventDefault(); setBusy(true); setMsg('');
     const f = Object.fromEntries(new FormData(e.target));
-    try { await api('support', { ...f, who: me ? me.name + ' (' + me.email + ')' : 'not logged in' }); e.target.reset(); setMsg("Sent. We'll get back to you by email or phone."); }
+    try { await api('support', { ...f, who: me ? me.name + ' (' + me.email + ')' : 'not logged in', diag: diag() }); e.target.reset(); setMsg("Sent. We'll get back to you by email or phone."); }
     catch (x) { setMsg(x.message); }
     setBusy(false);
   };

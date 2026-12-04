@@ -24,7 +24,7 @@ const RED_MS = 15 * 60e3;
 const DEFAULT_SETTINGS = {
   offline_message: 'GSH Ophthalmology is not receiving referrals right now. For RED ophthalmic emergencies, phone the ophthalmology registrar on call via the GSH switchboard: 021 404 9111.',
   auto_reply: 'Thank you for your referral to GSH Ophthalmology. We handle high volumes while running a clinical service, so please bear with us.',
-  app_url: APP_URL, extra_holidays: '', support_email: ''
+  app_url: APP_URL, extra_holidays: '', support_email: '', banner: ''   // banner: a message on every screen (Sheet > Settings), e.g. during an outage
 };
 
 // ---------- small helpers ----------
@@ -123,7 +123,7 @@ async function setStatus(patch) {
   const cur = (await db.doc('config/status').get()).data() || {}, next = { oncallId: cur.oncallId || '', forced: cur.forced || null, ...patch };
   const oc = next.oncallId ? await user(next.oncallId, true) : null, online = !!(oc && oc.status === 'active' && !next.forced);
   const s = { oncallId: oc ? oc.id : '', forced: next.forced || null, online,
-    oncall: oc ? { id: oc.id, name: displayName(oc), phone: oc.phone } : null,
+    oncall: oc ? { id: oc.id, name: displayName(oc), phone: oc.phone } : null, banner: await setting('banner'),
     message: online ? '' : (next.forced ? 'Referrals are paused: ' + next.forced.reason + '. ' : '') + await setting('offline_message') };
   await db.doc('config/status').set(s);
   return s;
@@ -265,7 +265,7 @@ const PUBLIC = {
     const to = normEmail(await setting('support_email')) || normEmail(env('OWNER_EMAIL'));
     if (!to) fail('Support is not set up yet');
     if (!env('BRIDGE_URL')) fail('Support is not set up yet');
-    await bridge('mail', { to, subject: 'EyeLink GSH support: ' + clean(r.name, 80), replyTo: normEmail(contact), body: 'From: ' + clean(r.name, 80) + '\nContact: ' + contact + '\nSigned in as: ' + clean(r.who, 120) + '\n\n' + clean(r.message, 3000) });
+    await bridge('mail', { to, subject: 'EyeLink GSH support: ' + clean(r.name, 80), replyTo: normEmail(contact), body: 'From: ' + clean(r.name, 80) + '\nContact: ' + contact + '\nSigned in as: ' + clean(r.who, 120) + '\nApp: ' + clean(r.diag, 300) + '\n\n' + clean(r.message, 3000) });
     await log('support request', null, contact, '');
     return { ok: true };
   },
@@ -400,6 +400,15 @@ const AUTHED = {
     if (list.includes(t)) return { ok: true };
     await ref.set({ list: [...list, t].slice(-5) });
     await log('push device added', u, null, clean(r.device, 60));
+    return { ok: true };
+  },
+  // the app crashed on someone's phone: kept in the Log and the function logs, so a reported problem can be traced
+  async clientError(r, u) {
+    await limit('err:' + u.id, 20, 3600e3, 'Too many error reports');
+    await limit('err:all', 300, 3600e3, 'Too many error reports');
+    const what = clean(r.message, 300), where = clean(r.where, 200);
+    console.warn('[app error]', displayName(u), '|', where, '|', what);
+    await log('app error', u, where, what);
     return { ok: true };
   },
   async pushError(r, u) { await noteOnce('push setup failed', displayName(u) + ' · ' + clean(r.device, 60) + ': ' + clean(r.error, 250)); return { ok: true }; },
@@ -889,7 +898,7 @@ exports.tick = onSchedule({ schedule: 'every 5 minutes', timeZone: 'Africa/Johan
   await refreshConfig().catch(e => noteOnce('config refresh failed', e.message));
   await seedExamples().catch(e => console.error('examples', e));
   const cur = await status(), msg = cur.online ? '' : (cur.forced ? 'Referrals are paused: ' + cur.forced.reason + '. ' : '') + await setting('offline_message');
-  if (cur.message !== msg) await setStatus({});
+  if (cur.message !== msg || (cur.banner || '') !== await setting('banner')) await setStatus({});   // a banner set in the Sheet reaches every phone within 5 min
   const now = Date.now(), today = ymd(now), meta = db.doc('meta/tick'), m = (await meta.get()).data() || {};
   if (inHours(now, await setting('extra_holidays')) && m.rosterDay !== today) {
     await meta.set({ rosterDay: today }, { merge: true });

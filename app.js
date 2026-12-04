@@ -44,7 +44,7 @@ function summary(x, rd, uid) {
   return { id: x.id, created: x.created, triage: x.triage, status: x.status, patient: x.patientName + ' ' + x.patientSurname,
     idNumber: String(x.idNumber || ''), folderNumber: String(x.folderNumber || ''), reason: x.reason, referrer: x.referrer, referrerInstitution: x.referrerInstitution,
     assignee: x.assignee, assigneeId: x.assigneeId, oncall: x.oncall, firstResponseAt: x.firstResponseAt, lastMsgAt: x.lastMsgAt, lastMsg: x.lastMsg,
-    lastFrom: !x.lastFromId ? '' : x.lastFromId === uid ? 'me' : 'them', sex: x.sex, age: x.age, mine: involved(x, uid),
+    lastFrom: !x.lastFromId ? '' : x.lastFromId === uid ? 'me' : 'them', sex: x.sex, age: x.age, mine: involved(x, uid), example: !!x.example,
     unread: !!x.lastMsgAt && x.lastMsgAt > (rd.r || 0) && x.lastFromId !== uid, archived: !!rd.a && rd.a >= (x.lastMsgAt || x.created) };
 }
 // who may do what (the server checks the same before every change)
@@ -385,7 +385,7 @@ function Item({ r, onSwipe }) {
   const link = html`<a class=${'item ' + r.triage + (isEsc(r) ? ' esc' : '') + (r.unread ? ' unread' : '')} href=${'#/r/' + r.id}
     onClick=${e => { if (Date.now() - swiped.current < 700) e.preventDefault(); }} style=${dx ? { transform: `translateX(${dx}px)`, transition: 'none' } : null}>
     <div class="grow">
-      <div class="row"><b>${r.patient}</b><small class="muted">${fmt(r.lastMsgAt || r.created)}</small></div>
+      <div class="row"><b>${r.patient}${r.example ? html` <span class="ex-tag">EXAMPLE</span>` : ''}</b><small class="muted">${fmt(r.lastMsgAt || r.created)}</small></div>
       <div class="muted ell">${r.sex ? r.sex[0] + ' ' + (r.age || '').replace(/ years.*/, 'y').replace(/ months/, 'mo') + ' · ' : ''}${r.reason}</div>
       <div class="row"><small>${isEsc(r) ? html`<b class="red-t">Unanswered ${Math.floor((Date.now() - r.created) / 60000)} min</b>` : STATUS_LABEL[r.status]}${r.assignee ? ' · ' + r.assignee.split(' (')[0] : ''}</small>
         ${r.unread ? html`<b class="st new">● New</b>` : r.lastFrom === 'them' ? html`<span class="st replied">↩ Replied</span>` : r.lastFrom === 'me' ? html`<span class="st sent">✓ Sent</span>` : ''}</div>
@@ -738,7 +738,7 @@ function Thread({ d, id, t, setT, sync }) {
     <div class="thead">
       <a href="#" class="back">‹</a>
       <i class=${'dot ' + r.triage}></i>
-      <div class="grow"><b>${r.patientName} ${r.patientSurname}</b><br /><small>${TRIAGE_INFO[r.triage].label} · ${STATUS_LABEL[r.status]}</small>
+      <div class="grow"><b>${r.patientName} ${r.patientSurname}${r.example ? html` <span class="ex-tag">EXAMPLE</span>` : ''}</b><br /><small>${TRIAGE_INFO[r.triage].label} · ${STATUS_LABEL[r.status]}</small>
         <button type="button" class="link print-btn" onClick=${printRef}>Print</button></div>
       ${(() => { const s = d.refs.find(x => x.id === r.id), on = !(s && s.archived);
         return html`<button type="button" class="btn alt sm" title=${on ? 'Hide from your active list until there is a new message' : ''}

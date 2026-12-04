@@ -661,11 +661,11 @@ const AUTHED = {
   async stats(r, u) {
     if (!isAdmin(u)) fail('Consultants only');
     const [refs, logs, users] = await Promise.all([db.collection('referrals').select('created', 'triage', 'status', 'sex', 'dob', 'referrerInstitution', 'referrerId', 'facility', 'suburb', 'reason', 'oncall', 'assignee',
-      'firstResponseAt', 'acceptedAt', 'clinic', 'firstResponder', 'escalatedAt', 'vaRightNote', 'vaLeftNote').get(), db.collection('log').orderBy('ts').get(), db.collection('users').get()]);
+      'firstResponseAt', 'acceptedAt', 'clinic', 'firstResponder', 'escalatedAt', 'vaRightNote', 'vaLeftNote', 'example').get(), db.collection('log').orderBy('ts').get(), db.collection('users').get()]);
     const byId = {};
     users.docs.forEach(d => { byId[d.id] = d.data(); });
     return {
-      refs: refs.docs.map(d => { const x = d.data(); return {
+      refs: refs.docs.filter(d => !d.get('example')).map(d => { const x = d.data(); return {   // examples don't count
         created: x.created, triage: x.triage, status: x.status, sex: x.sex, ageY: x.dob ? ageOn(new Date(x.dob), new Date(x.created + 2 * 3600e3)).years : null, institution: x.referrerInstitution, profession: (byId[x.referrerId] || {}).profession || '',
         facility: x.facility, suburb: x.suburb, reason: x.reason, oncall: x.oncall, assignee: x.assignee, firstResponseAt: x.firstResponseAt,
         acceptedAt: x.acceptedAt, clinic: x.clinic, firstResponder: x.firstResponder, escalatedAt: x.escalatedAt, vaTest: /EyeLink/.test(x.vaRightNote + ' ' + x.vaLeftNote) }; }),
@@ -760,10 +760,101 @@ async function ensureCors() {
   await ref.set({ v: want, at: Date.now() });
 }
 
+
+// ---------- once: the owner's and the demo referrer's profiles (from the Sheet) + 3 marked example referrals ----------
+const SEED = 'examples-1';
+async function profileFromSheet(email) {
+  const a = email && await fauth.getUserByEmail(email).catch(() => null);
+  if (!a) return null;
+  const d = await db.doc('users/' + a.uid).get();
+  if (d.exists) return { id: a.uid, ...d.data() };
+  const j = await bridge('legacyUser', { email });
+  if (!j || !j.user) return null;
+  const x = j.user, role = email === normEmail(env('OWNER_EMAIL')) ? 'consultant' : isRole(x.role) || x.role === 'referrer' ? x.role : 'referrer';
+  const u = { id: a.uid, created: Date.now(), email, name: clean(x.name), surname: clean(x.surname), callMe: clean(x.callMe || x.name + ' ' + x.surname, 40),
+    role, status: 'active', phone: normPhone(x.phone) || clean(x.phone), hpcsa: clean(x.hpcsa), degree: clean(x.degree), about: clean(x.about, 1000), photo: '',
+    approvedBy: role === 'referrer' ? '' : 'Moved from the previous EyeLink' };
+  u.staff = role !== 'referrer';
+  u.institution = u.staff ? 'GSH Ophthalmology' : clean(x.institution);
+  u.profession = u.staff ? '' : clean(x.profession);
+  u.displayName = displayName(u);
+  const { id, ...doc } = u;
+  await db.doc('users/' + a.uid).create(doc);
+  await claims(u);
+  return u;
+}
+
+async function seedExamples() {
+  const flag = db.doc('meta/seed');
+  if ((await flag.get()).get('v') === SEED) return;
+  const gsh = await profileFromSheet(normEmail(env('OWNER_EMAIL'))), rf = await profileFromSheet(normEmail(env('DEMO_EMAIL')));
+  if (!gsh || !rf) { console.warn('examples: owner or demo account missing'); return; }
+  const now = Date.now(), ago = m => now - m * 60e3, G = displayName(gsh), F = displayName(rf);
+  const saMidnight = days => { const d = sast(now + days * 864e5); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - 2 * 3600e3; };
+  const photo = (e, what) => ({ kit: 'photo', name: (e === 'R' ? 'Right' : 'Left') + ' eye ' + what, mime: 'image/jpeg', eye: e });
+  const auto = await setting('auto_reply');
+  const cases = [
+    { minutes: 95, triage: 'red', status: 'accepted', name: 'Sipho', surname: 'Mthembu (example)', sex: 'Male', dob: '1992-05-10', suburb: 'Athlone', occupation: 'Construction worker',
+      reason: 'Chemical eye injury within the last 6 hours', vaRight: '6/36', vaRightNote: '', vaLeft: '6/6', vaLeftNote: '',
+      summary: 'Wet cement splashed into the right eye at work about 2 hours ago. Irrigated with 2 litres of normal saline here; pH 7 after irrigation. Severe pain, photophobia, conjunctival injection. No other injuries.',
+      questions: 'Please assess the right eye urgently for chemical injury.', clinic: 'GSH Eye Casualty, now', appt: 0,
+      files: [photo('R', '(example photo)'), photo('L', '(example photo)')],
+      chat: [[93, rf, 'msg', 'He is still in a lot of pain. Should we keep irrigating?'],
+        [90, gsh, 'msg', 'Yes, keep irrigating while you arrange transport, and sweep the fornices for cement particles. No eye patch. Send him to GSH Eye Casualty now.'],
+        [88, rf, 'msg', 'Photo of the right eye after irrigation.', [{ kit: 'photo', name: 'Right eye after irrigation (example photo)', mime: 'image/jpeg' }]],
+        [85, gsh, 'system', 'ACCEPTED by ' + G + '. Appointment: ' + dateText(saMidnight(0)) + ', GSH Eye Casualty, now.'],
+        [80, rf, 'msg', 'He is on his way, about 40 minutes. Thank you.']] },
+    { minutes: 300, triage: 'yellow', status: 'accepted', name: 'Fatima', surname: 'Hendricks (example)', sex: 'Female', dob: '1985-06-17', suburb: 'Rondebosch', occupation: 'Teacher',
+      reason: 'Red painful eye', vaRight: '6/12', vaRightNote: '', vaLeft: '6/6', vaLeftNote: '',
+      summary: 'Two days of a painful red right eye with photophobia and blurred vision. Circumlimbal injection, no discharge. Possible anterior uveitis.',
+      questions: 'Please assess for anterior uveitis.', clinic: 'GSH OPD, 7 am Q clinic with this referral printed', appt: 1,
+      files: [photo('R', '(example photo)'), photo('L', '(example photo)')],
+      chat: [[280, gsh, 'msg', 'Thank you. Any previous episodes, or back pain / joint problems? Please measure the IOP if you can.'],
+        [262, rf, 'msg', 'One similar episode 3 years ago, and she has lower back stiffness in the mornings. IOP 18 mmHg right, 16 left.'],
+        [255, gsh, 'system', 'ACCEPTED by ' + G + '. Appointment: ' + dateText(saMidnight(1)) + ', GSH OPD, 7 am Q clinic with this referral printed.'],
+        [254, gsh, 'msg', 'No treatment needed before then. If the pain or vision gets much worse overnight, send her to Eye Casualty.'],
+        [240, rf, 'msg', 'Thank you, I have told her.']] },
+    { minutes: 25, triage: 'green', status: 'sent', name: 'Gert', surname: 'van der Merwe (example)', sex: 'Male', dob: '1952-03-09', suburb: 'Observatory', occupation: 'Retired',
+      reason: 'Cataracts', vaRight: '6/24', vaRightNote: '', vaLeft: '6/18', vaLeftNote: '',
+      summary: 'Gradual blurred vision in both eyes over 2 years, worse with night driving and glare. Dense nuclear cataracts both eyes on examination. Well-controlled hypertension.',
+      questions: 'Please assess for cataract surgery.', files: [photo('R', '(example photo)'), photo('L', '(example photo)')], chat: [] }
+  ];
+  for (const c of cases) {
+    const created = ago(c.minutes), dob = new Date(c.dob + 'T00:00:00Z').getTime(), id = newRefId(), rr = R(id), batch = db.batch();
+    const msgs = [[c.minutes - 0.2, null, 'system', auto], ...c.chat];
+    const last = msgs[msgs.length - 1], lastAt = ago(last[0]), done = c.status !== 'sent', first = c.chat.find(m => m[1] === gsh);
+    batch.set(rr, {
+      example: true, created, updated: lastAt, triage: c.triage, status: c.status,
+      referrerId: rf.id, referrer: F, referrerInstitution: rf.institution, referrerPhone: rf.phone, oncall: 'Nobody (offline)',
+      participants: done ? [rf.id, gsh.id] : [rf.id], names: done ? { [rf.id]: F, [gsh.id]: G } : { [rf.id]: F },
+      readBy: { [rf.id]: lastAt, ...(done ? { [gsh.id]: lastAt } : {}) }, deliveredBy: {},
+      patientName: c.name, patientSurname: c.surname, idNumber: '', noIdReason: 'Example referral, not a real patient', foreigner: 'No', docNumber: '',
+      dob, sex: c.sex, age: ageOn(new Date(dob), sast(created)).text, folderNumber: 'NEW', address: '1 Example Street', suburb: c.suburb, facility: 'Groote Schuur Hospital',
+      occupation: c.occupation, patientPhone: '+27820000000', reason: c.reason, vaRight: c.vaRight, vaRightNote: c.vaRightNote, vaLeft: c.vaLeft, vaLeftNote: c.vaLeftNote,
+      clinicalSummary: c.summary, questions: c.questions, files: c.files,
+      assigneeId: done ? gsh.id : '', assignee: done ? G : '', assigneePhone: done ? gsh.phone : '',
+      acceptedAt: done ? ago(c.chat.find(m => m[2] === 'system')[0]) : 0, apptDate: done ? saMidnight(c.appt) : 0, clinic: done ? c.clinic : '', advice: '',
+      firstResponseAt: first ? ago(first[0]) : 0, firstResponder: first ? G : '', escalatedAt: 0,
+      lastMsgAt: lastAt, lastMsg: String(last[3] || 'Attachment').slice(0, 80), lastFromId: last[1] ? last[1].id : ''
+    });
+    msgs.forEach(([m, who, kind, text, files]) => batch.set(rr.collection('messages').doc(), {
+      ts: ago(m), senderId: who ? who.id : '', sender: who ? displayName(who) : 'GSH Ophthalmology', kind, text, files: files || [], replyTo: '', mentions: [], rid: '', vis: 'all' }));
+    await batch.commit();
+    for (const u of done ? [rf, gsh] : [rf]) await db.doc('reads/' + u.id).set({ [id]: { r: lastAt } }, { merge: true });
+  }
+  for (const prefix of ['up/testref01/', 'up/testcons01/']) {   // leftovers from the first test run (fake files)
+    const [fs] = await bucket.getFiles({ prefix });
+    await Promise.all(fs.map(f => f.delete().catch(() => {})));
+  }
+  await flag.set({ v: SEED, at: now });
+  console.log('examples added');
+}
+
 exports.tick = onSchedule({ schedule: 'every 5 minutes', timeZone: 'Africa/Johannesburg' }, async () => {
   fetch('https://us-central1-eyelink-gsh.cloudfunctions.net/api', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"data":{"action":"ping"}}' }).catch(() => {});   // keep warm
   await ensureCors().catch(e => noteOnce('storage cors failed', e.message));
   await refreshConfig().catch(e => noteOnce('config refresh failed', e.message));
+  await seedExamples().catch(e => console.error('examples', e));
   const cur = await status(), msg = cur.online ? '' : (cur.forced ? 'Referrals are paused: ' + cur.forced.reason + '. ' : '') + await setting('offline_message');
   if (cur.message !== msg) await setStatus({});
   const now = Date.now(), today = ymd(now), meta = db.doc('meta/tick'), m = (await meta.get()).data() || {};

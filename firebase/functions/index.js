@@ -225,6 +225,12 @@ async function members(ref, u, ps, patch, text, notify, title) {
   return { ok: true };
 }
 
+async function assignTo(ref, u, to) {   // the assigned doctor joins the chat; whoever assigns stays where they are
+  const ps = uniq([...(ref.participants || []), ref.referrerId, to.id]);
+  await R(ref.id).update({ assigneeId: to.id, assignee: displayName(to), assigneePhone: to.phone || '', participants: ps, ['names.' + to.id]: displayName(to) });
+  Object.assign(ref, { assigneeId: to.id, participants: ps });
+  await addMsg(ref, u, 'member', displayName(u) + ' assigned this referral to ' + displayName(to) + '.');
+}
 async function outcome(ref, u, patch, text) {
   const now = Date.now();
   await R(ref.id).update({ ...patch, updated: now, assigneeId: u.id, assignee: displayName(u), assigneePhone: u.phone || '', ['names.' + u.id]: displayName(u) });
@@ -456,7 +462,7 @@ const AUTHED = {
       occupation: clean(d.occupation), patientPhone: normPhone(d.patientPhone),
       reason: clean(d.reason), vaRight: d.vaRight, vaRightNote: clean(d.vaRightNote), vaLeft: d.vaLeft, vaLeftNote: clean(d.vaLeftNote),
       clinicalSummary: clean(d.clinicalSummary, 5000), questions: clean(d.questions, 3000), files,
-      assigneeId: '', assignee: '', firstResponseAt: 0, escalatedAt: 0, lastMsgAt: 0, lastMsg: '', lastFromId: ''
+      assigneeId: oc ? oc.id : '', assignee: oc ? oc.name : '', assigneePhone: oc ? oc.phone || '' : '', firstResponseAt: 0,   // the on-call doctor is assigned; nobody on call = unassigned escalatedAt: 0, lastMsgAt: 0, lastMsg: '', lastFromId: ''
     });
     const { id: _, ...doc } = ref;
     for (let i = 0; ; i++) {   // create() never overwrites: if this number exists already (1 in 65 536 per day), take another
@@ -521,6 +527,26 @@ const AUTHED = {
     if (to.id === ref.assigneeId) bad(displayName(to) + ' already has this referral', 'toId');
     const ps = a.parts.filter(x => x !== u.id || x === ref.referrerId).concat(to.id);
     return members(ref, u, ps, { assigneeId: to.id, assignee: displayName(to), assigneePhone: to.phone || '' }, displayName(u) + ' handed this referral over to ' + displayName(to) + '.', [to.id], 'Referral handed over to you');
+  },
+  // a referral sent while nobody was on call is unassigned: any GSH staff member can assign it to a doctor
+  async assign(r, u) {
+    if (u.role === 'referrer') fail('Not allowed');
+    const ref = await loadRef(r.id, u), to = await user(r.toId);
+    if (!to || to.status !== 'active' || !RECEIVERS.includes(to.role)) bad('Pick an MO, registrar or consultant', 'toId');
+    if (ref.assigneeId) bad('Already assigned to ' + ref.assignee, 'toId');
+    await assignTo(ref, u, to);
+    await push([to.id], 'Referral assigned to you', displayName(u) + ': ' + (ref.reason || ''), ref.id, ref.triage === 'red');
+    return { ok: true };
+  },
+  async assignAllOnCall(r, u) {
+    if (u.role === 'referrer') fail('Not allowed');
+    const st = await status(), to = st.oncall && await user(st.oncall.id);
+    if (!to) fail('Nobody is on call');
+    const q = await db.collection('referrals').where('assigneeId', '==', '').where('status', '==', 'sent').get();
+    const refs = q.docs.filter(d => !d.get('example')).map(d => ({ id: d.id, ...d.data() }));   // examples stay as they are
+    for (const ref of refs) await assignTo(ref, u, to);
+    if (refs.length) await push([to.id], refs.length + ' referral' + (refs.length > 1 ? 's' : '') + ' assigned to you', 'Assigned by ' + displayName(u), '', refs.some(x => x.triage === 'red'));
+    return { ok: true, n: refs.length };
   },
   async addPeople(r, u) {
     const ref = await loadRef(r.id, u), a = access(ref, u, await status()), to = await user(r.toId);

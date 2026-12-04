@@ -12,7 +12,7 @@ const FB = 'https://www.gstatic.com/firebasejs/10.12.2/';
 
 // ---------- plumbing ----------
 
-const DOING = { submitReferral: 'Sending the referral', sendMessage: 'Sending your message', accept: 'Saving the acceptance', advise: 'Saving the advice', completeSignup: 'Saving your account' };
+const DOING = { submitReferral: 'Sending the referral', sendMessage: 'Sending your message', accept: 'Saving the acceptance', assign: 'Assigning the referral', assignAllOnCall: 'Assigning the referrals', advise: 'Saving the advice', completeSignup: 'Saving your account' };
 
 // Firebase: logins, the live database (kept on the phone too, so lists open instantly and work with a weak signal),
 // photo storage, and the `api` function for every change. See firebase/DESIGN.md.
@@ -44,7 +44,7 @@ function summary(x, rd, uid) {
   return { id: x.id, created: x.created, triage: x.triage, status: x.status, patient: x.patientName + ' ' + x.patientSurname,
     idNumber: String(x.idNumber || ''), folderNumber: String(x.folderNumber || ''), reason: x.reason, referrer: x.referrer, referrerInstitution: x.referrerInstitution,
     assignee: x.assignee, assigneeId: x.assigneeId, oncall: x.oncall, firstResponseAt: x.firstResponseAt, lastMsgAt: x.lastMsgAt, lastMsg: x.lastMsg,
-    lastFrom: !x.lastFromId ? '' : x.lastFromId === uid ? 'me' : 'them', sex: x.sex, age: x.age, mine: involved(x, uid), example: !!x.example, demo: !!x.demo,
+    lastFrom: !x.lastFromId ? '' : x.lastFromId === uid ? 'me' : 'them', sex: x.sex, age: x.age, mine: involved(x, uid), example: !!x.example, demo: !!x.demo, unassigned: !x.assigneeId,
     unread: !!x.lastMsgAt && x.lastMsgAt > (rd.r || 0) && x.lastFromId !== uid, archived: !!rd.a && rd.a >= (x.lastMsgAt || x.created) };
 }
 // who may do what (the server checks the same before every change)
@@ -382,14 +382,14 @@ function Header({ d, hash }) {
 
 // ---------- referral lists ----------
 
-function Item({ r, onSwipe }) {
+function Item({ r, onSwipe, staff }) {
   const [dx, setDx] = useState(0), t0 = useRef(null), swiped = useRef(0);
-  const link = html`<a class=${'item ' + r.triage + (isEsc(r) ? ' esc' : '') + (r.unread ? ' unread' : '')} href=${'#/r/' + r.id}
+  const link = html`<a class=${'item ' + r.triage + (isEsc(r) ? ' esc' : '') + (r.unread ? ' unread' : '') + (staff && r.unassigned ? ' unassigned' : '')} href=${'#/r/' + r.id}
     onClick=${e => { if (Date.now() - swiped.current < 700) e.preventDefault(); }} style=${dx ? { transform: `translateX(${dx}px)`, transition: 'none' } : null}>
     <div class="grow">
       <div class="row"><b>${r.patient}${tagOf(r)}</b><small class="muted">${fmt(r.lastMsgAt || r.created)}</small></div>
       <div class="muted ell">${r.sex ? r.sex[0] + ' ' + (r.age || '').replace(/ years.*/, 'y').replace(/ months/, 'mo') + ' · ' : ''}${r.reason}</div>
-      <div class="row"><small>${isEsc(r) ? html`<b class="red-t">Unanswered ${Math.floor((Date.now() - r.created) / 60000)} min</b>` : STATUS_LABEL[r.status]}${r.assignee ? ' · ' + r.assignee.split(' (')[0] : ''}</small>
+      <div class="row"><small>${isEsc(r) ? html`<b class="red-t">Unanswered ${Math.floor((Date.now() - r.created) / 60000)} min</b>` : STATUS_LABEL[r.status]}${staff && r.unassigned ? html` <span class="unas-tag">UNASSIGNED</span>` : r.assignee ? html` <span class="asg">· ${r.assignee.split(' (')[0]}</span>` : ''}</small>
         ${r.unread ? html`<b class="st new">● New</b>` : r.lastFrom === 'them' ? html`<span class="st replied">↩ Replied</span>` : r.lastFrom === 'me' ? html`<span class="st sent">✓ Sent</span>` : ''}</div>
       <small class="muted ell">${r.lastMsg || r.referrer}</small>
     </div>
@@ -427,7 +427,8 @@ const STATUS_FILTERS = {
   unreplied: r => r.status === 'sent' && !r.firstResponseAt,
   sent: r => r.status === 'sent',
   accepted: r => r.status === 'accepted',
-  advised: r => r.status === 'advised'
+  advised: r => r.status === 'advised',
+  unassigned: r => r.unassigned
 };
 
 function List({ d, sync }) {
@@ -476,6 +477,9 @@ function List({ d, sync }) {
   const sel = (key, label, opts) => html`<label class="f mini"><span>${label}</span><select onChange=${e => upd({ [key]: e.target.value })}>
     ${opts.map(([v, t]) => html`<option value=${v} selected=${p[key] === v}>${t}</option>`)}</select></label>`;
   const waiting = d.refs.filter(r => STATUS_FILTERS.unreplied(r)).length;
+  const unas = d.refs.filter(r => r.unassigned && !r.example).length, oc = d.status.oncall;   // sent while nobody was on call
+  const assignAll = () => confirm('Assign all ' + unas + ' unassigned referral' + (unas > 1 ? 's' : '') + ' to ' + oc.name + '?')
+    && api('assignAllOnCall').then(() => sync(true)).catch(e => alert(e.message));
 
   return html`<main>
     <${PushBanner} />
@@ -487,13 +491,15 @@ function List({ d, sync }) {
     ${p.q.length >= 2 && !older && html`<button class="link" onClick=${searchOld}>Search all history for "${p.q}"</button>`}
     ${p.tab === 'mine' ? seg('arch', [[false, 'Active'], [true, 'Archived']])
       : html`<div class="filters">
-          ${sel('status', 'Status', [['', 'All'], ['unreplied', 'Unreplied'], ['sent', 'Awaiting outcome'], ['accepted', 'Accepted'], ['advised', 'Management advised']])}
+          ${sel('status', 'Status', [['', 'All'], ['unreplied', 'Unreplied'], ['sent', 'Awaiting outcome'], ['accepted', 'Accepted'], ['advised', 'Management advised'], ['unassigned', 'Unassigned']])}
           ${sel('triage', 'Triage', [['', 'All'], ...TRIAGE.map(c => [c, TRIAGE_INFO[c].label])])}
           ${sel('doc', 'Doctor', [['', 'Everyone'], ...docs.map(x => [x, x.split(' (')[0]])])}
           ${sel('sort', 'Sort', [['triage', 'Triage, then oldest'], ['newest', 'Newest first'], ['oldest', 'Oldest first'], ['activity', 'Last activity']])}
         </div>`}
+    ${p.tab === 'practice' && unas > 0 && html`<div class="unas-bar"><b>${unas} unassigned</b> (sent while nobody was on call)
+      ${oc ? html`<button type="button" class="btn sm" onClick=${assignAll}>Assign all to ${short(oc.name)} (on call)</button>` : html`<small>Put someone on call to assign them all at once, or open each one.</small>`}</div>`}
     <small class="muted">${refs.length} referral${refs.length === 1 ? '' : 's'}${older ? ' (all history)' : p.tab === 'practice' ? ' (open + last 14 days)' : ''}</small>
-    ${refs.length ? refs.map(r => html`<${Item} key=${r.id} r=${r} onSwipe=${p.tab === 'mine' ? archive : null} />`)
+    ${refs.length ? refs.map(r => html`<${Item} key=${r.id} r=${r} staff=${true} onSwipe=${p.tab === 'mine' ? archive : null} />`)
       : html`<p class="muted center">${p.tab === 'mine' ? (p.arch ? 'Nothing archived.' : 'No active referrals you are involved in.') : 'No referrals match.'}</p>`}
   </main>`;
 }
@@ -598,7 +604,7 @@ function People({ d, t, act, sync }) {
   return html`<div class="card people">
     <b>In this chat</b>
     ${t.members.map(m => html`<div class="row"><span>${m.id === me ? 'You' : m.name}</span>
-      <small class="muted">${m.id === r.referrerId ? 'Referrer' : m.id === r.assigneeId ? 'GSH doctor' : ''}</small></div>`)}
+      <small class="muted">${m.id === r.referrerId ? 'Referrer' : m.id === r.assigneeId ? 'Assigned' : ''}</small></div>`)}
     ${isStaff && !staff && html`<small class="muted">Loading staff…</small>`}
     ${t.can.outcome && staff && html`<form class="row" onSubmit=${form('handOver')}>
       <select name="toId" class="grow"><option value="">Hand over to…</option>${opts(staff.filter(x => RECEIVERS.includes(x.role) && x.id !== r.assigneeId && x.id !== me))}</select>
@@ -610,6 +616,18 @@ function People({ d, t, act, sync }) {
     ${isStaff && inChat.has(me) && me !== r.referrerId && me !== r.assigneeId && html`<button type="button" class="link red-t"
       onClick=${() => confirm('Leave this chat? You can still find it under Practice patients.') && act('Leaving…', async () => { const res = await api('leave', { id: r.id }); go(''); sync(true); return res; })}>Leave chat</button>`}
   </div>`;
+}
+
+// an unassigned referral (sent while nobody was on call): any GSH staff member picks the doctor; the on-call doctor is preselected
+function AssignBar({ d, r, act }) {
+  const [staff, setStaff] = useState(null), oc = d.status.oncall;
+  useEffect(() => { Promise.resolve(getStaff()).then(setStaff).catch(() => setStaff([])); }, []);
+  const list = (staff || []).filter(x => RECEIVERS.includes(x.role));
+  return html`<form class="unas-bar" onSubmit=${e => { e.preventDefault(); const toId = e.target.toId.value; toId && act('Assigning…', () => api('assign', { id: r.id, toId })); }}>
+    <b>Unassigned</b><small>Sent while nobody was on call. Assign it to a doctor:</small>
+    <div class="row"><select name="toId" class="grow">${!staff ? html`<option value="">Loading…</option>` : html`<option value="">Choose a doctor…</option>`}
+      ${list.map(x => html`<option value=${x.id} selected=${oc && oc.id === x.id}>${x.name}${oc && oc.id === x.id ? ' · on call' : ''}</option>`)}</select>
+      <button class="btn sm">Assign</button></div></form>`;
 }
 
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
@@ -743,6 +761,7 @@ function Thread({ d, id, t, setT, sync }) {
       <a href="#" class="back">‹</a>
       <i class=${'dot ' + r.triage}></i>
       <div class="grow"><b>${r.patientName} ${r.patientSurname}${tagOf(r)}</b><br /><small>${TRIAGE_INFO[r.triage].label} · ${STATUS_LABEL[r.status]}</small>
+        ${r.assigneeId ? html`<small class="asg"> · ${short(r.assignee)}</small>` : staff && html` <span class="unas-tag">UNASSIGNED</span>`}
         <button type="button" class="link print-btn" onClick=${printRef}>Print</button></div>
       ${(() => { const s = d.refs.find(x => x.id === r.id), on = !(s && s.archived);
         return html`<button type="button" class="btn alt sm" title=${on ? 'Hide from your active list until there is a new message' : ''}
@@ -750,6 +769,7 @@ function Thread({ d, id, t, setT, sync }) {
       <button type="button" class=${'btn sm' + (panel === 'people' ? '' : ' alt')} title="Who is in this chat" onClick=${() => setPanel(panel === 'people' ? '' : 'people')}>👥 ${t.members.length}</button>
     </div>
     ${panel === 'people' && html`<${People} d=${d} t=${t} act=${act} sync=${sync} />`}
+    ${staff && !r.assigneeId && html`<${AssignBar} d=${d} r=${r} act=${act} />`}
     ${!staff && r.triage === 'red' && r.status === 'sent' && !r.firstResponseAt && html`<div class="alert"><b>RED referral.</b> Please call if there is no response within 15 minutes:
       ${d.status.oncall ? html` ${d.status.oncall.name} ${tel(d.status.oncall.phone)}` : withTel(d.status.message)}</div>`}
     ${t.history && t.history.length > 0 && html`<details class="card history">

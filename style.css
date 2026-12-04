@@ -220,3 +220,10 @@ img.att { cursor: zoom-in; } .example { background: none; border: 0; padding: 0;
 /* example referrals (to show people how EyeLink works) */
 .ex-tag { background: #fff3cd; color: #6b4e00; border-radius: 4px; font-size: 10px; font-weight: 700; padding: 1px 5px; vertical-align: middle; }
 .center-link { display: block; text-align: center; margin: 6px 0 2px; font-size: 14px; }
+/* unassigned referrals (sent while nobody was on call): purple haze; the assigned doctor in very small text */
+.item.unassigned { background: linear-gradient(90deg, #efe3ff, #f8f2ff); box-shadow: 0 0 0 2px #b48be0, 0 0 12px rgba(140, 80, 210, .35); }
+.unas-tag { background: #7b3fc4; color: #fff; border-radius: 4px; font-size: 10px; font-weight: 700; padding: 1px 5px; vertical-align: middle; letter-spacing: .3px; }
+.asg { font-size: 10.5px; color: var(--muted); font-weight: 400; }
+.unas-bar { display: flex; flex-direction: column; gap: 6px; background: #f3eaff; border: 1px solid #c9a8ef; border-radius: 12px; padding: 10px 12px; margin: 8px 0; }
+.unas-bar b { color: #5b2a99; } .unas-bar .btn { align-self: flex-start; background: #7b3fc4; } .unas-bar .row { gap: 8px; }
+@media print { .unas-bar { display: none; } }

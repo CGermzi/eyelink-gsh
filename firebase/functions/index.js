@@ -160,9 +160,9 @@ function access(ref, u, st) {
   const isPart = parts.includes(u.id), isOncall = !!(st.oncall && st.oncall.id === u.id);
   return {
     parts, isPart, isOncall,
-    message: u.role === 'referrer' ? ref.referrerId === u.id : u.role === 'consultant' || isPart || (RECEIVERS.includes(u.role) && isOncall && ref.status === 'sent'),
+    message: u.role === 'referrer' ? ref.referrerId === u.id : u.role === 'consultant' || isPart || (RECEIVERS.includes(u.role) && ref.demo) || (RECEIVERS.includes(u.role) && isOncall && ref.status === 'sent'),
     intervene: u.role === 'consultant' && !isPart,
-    outcome: RECEIVERS.includes(u.role) && (isPart || (isOncall && ref.status === 'sent') || u.role === 'consultant')
+    outcome: RECEIVERS.includes(u.role) && (isPart || (isOncall && ref.status === 'sent') || u.role === 'consultant' || !!ref.demo)
   };
 }
 async function loadRef(id, u) {
@@ -235,7 +235,7 @@ async function history(ref) {
   await Promise.all(['idNumber', 'docNumber', 'folderNumber'].map(async k => {
     const v = String(ref[k] || '').trim();
     if (v.length < 4) return;
-    (await db.collection('referrals').where(k, '==', v).limit(20).get()).docs.forEach(d => { if (d.id !== ref.id) seen.set(d.id, d.data()); });
+    (await db.collection('referrals').where(k, '==', v).limit(20).get()).docs.forEach(d => { if (d.id !== ref.id && !d.get('demo') && !d.get('example')) seen.set(d.id, d.data()); });
   }));
   return [...seen].map(([id, x]) => ({ id, created: x.created })).sort((a, b) => b.created - a.created);
 }
@@ -401,7 +401,8 @@ const AUTHED = {
 
   // ----- referrals -----
   async submitReferral(r, u) {
-    if (u.role !== 'referrer') fail('GSH Ophthalmology staff cannot send referrals in EyeLink');
+    const demo = !!(r.data && r.data.demo === true);   // a practice referral to show people how EyeLink works
+    if (u.role !== 'referrer' && !demo) fail('GSH Ophthalmology staff cannot send referrals in EyeLink');
     const st = await status(), d = r.data || {};
     if (!d.referrerConfirmed) bad('Confirm that your details are correct', 'referrerConfirmed');
     need(d, ['triage', 'patientName', 'patientSurname', 'folderNumber', 'patientPhone', 'address', 'suburb', 'occupation', 'reason', 'clinicalSummary', 'questions']);
@@ -425,7 +426,7 @@ const AUTHED = {
     const fileList = x => arr(x).filter(f => f && typeof f === 'object' && sid(f.id));
     if (!fileList(d.eyeR).length) bad('Add a close-up photo of the right eye', 'eyeR');
     if (!fileList(d.eyeL).length) bad('Add a close-up photo of the left eye', 'eyeL');
-    if (!st.online) {   // a referral started while open may be finished within 24 h
+    if (!st.online && !demo) {   // a referral started while open may be finished within 24 h
       const dr = await db.doc('drafts/' + u.id).get();
       const started = dr.exists ? dr.get('startedAt') : null, ms = started && started.toMillis ? started.toMillis() : +started || 0;
       if (!ms || Date.now() - ms > 864e5) fail(st.message);
@@ -443,7 +444,7 @@ const AUTHED = {
     Object.assign(ref, {
       created: t, updated: t, triage: d.triage, status: 'sent',
       referrer: displayName(u), referrerInstitution: u.institution, referrerPhone: u.phone,
-      oncall: oc ? oc.name : 'Nobody (offline)', participants: uniq([u.id, oc ? oc.id : '']),   // the on-call doctor is in it from the start
+      demo, oncall: oc ? oc.name : 'Nobody (offline)', participants: uniq([u.id, oc ? oc.id : '']),   // the on-call doctor is in it from the start
       names: { [u.id]: displayName(u), ...(oc ? { [oc.id]: oc.name } : {}) }, readBy: { [u.id]: t }, deliveredBy: {},
       patientName: clean(d.patientName), patientSurname: clean(d.patientSurname), idNumber: String(d.idNumber || '').replace(/\s/g, ''),
       dob: dob.getTime(), sex: d.sex, age: ageOn(dob, now).text,
@@ -462,12 +463,13 @@ const AUTHED = {
     await db.doc('drafts/' + u.id).delete();
     const auto = await setting('auto_reply');
     if (auto) await addMsg(ref, null, 'system', auto);
-    const seen = await history(ref);
+    const seen = demo ? [] : await history(ref);
     if (seen.length) await addMsg(ref, null, 'staff', 'Same patient as ' + seen.length + ' earlier referral' + (seen.length > 1 ? 's' : '') + ': ' +
       seen.map(h => h.id + ' (' + dateText(h.created) + ')').join(', ') + '. See Patient referred before above the chat.');
     const seenAt = Date.now();
     await Promise.all([db.doc('reads/' + u.id).set({ [id]: { r: seenAt } }, { merge: true }), R(id).update({ ['readBy.' + u.id]: seenAt })]);
-    await push(oc && oc.id !== u.id ? [oc.id] : [], TRIAGE_INFO[d.triage].label + ' referral', ref.reason, id, d.triage === 'red');
+    if (demo) await push((oc ? [oc.id] : await staffIds(true)).filter(x => x !== u.id), 'DEMO ' + TRIAGE_INFO[d.triage].label + ' referral', ref.reason, id, false);   // on call, else the consultants
+    else await push(oc && oc.id !== u.id ? [oc.id] : [], TRIAGE_INFO[d.triage].label + ' referral', ref.reason, id, d.triage === 'red');
     return { id };
   },
 
@@ -661,11 +663,11 @@ const AUTHED = {
   async stats(r, u) {
     if (!isAdmin(u)) fail('Consultants only');
     const [refs, logs, users] = await Promise.all([db.collection('referrals').select('created', 'triage', 'status', 'sex', 'dob', 'referrerInstitution', 'referrerId', 'facility', 'suburb', 'reason', 'oncall', 'assignee',
-      'firstResponseAt', 'acceptedAt', 'clinic', 'firstResponder', 'escalatedAt', 'vaRightNote', 'vaLeftNote', 'example').get(), db.collection('log').orderBy('ts').get(), db.collection('users').get()]);
+      'firstResponseAt', 'acceptedAt', 'clinic', 'firstResponder', 'escalatedAt', 'vaRightNote', 'vaLeftNote', 'example', 'demo').get(), db.collection('log').orderBy('ts').get(), db.collection('users').get()]);
     const byId = {};
     users.docs.forEach(d => { byId[d.id] = d.data(); });
     return {
-      refs: refs.docs.filter(d => !d.get('example')).map(d => { const x = d.data(); return {   // examples don't count
+      refs: refs.docs.filter(d => !d.get('example') && !d.get('demo')).map(d => { const x = d.data(); return {   // examples and demos don't count
         created: x.created, triage: x.triage, status: x.status, sex: x.sex, ageY: x.dob ? ageOn(new Date(x.dob), new Date(x.created + 2 * 3600e3)).years : null, institution: x.referrerInstitution, profession: (byId[x.referrerId] || {}).profession || '',
         facility: x.facility, suburb: x.suburb, reason: x.reason, oncall: x.oncall, assignee: x.assignee, firstResponseAt: x.firstResponseAt,
         acceptedAt: x.acceptedAt, clinic: x.clinic, firstResponder: x.firstResponder, escalatedAt: x.escalatedAt, vaTest: /EyeLink/.test(x.vaRightNote + ' ' + x.vaLeftNote) }; }),
@@ -875,7 +877,7 @@ exports.tick = onSchedule({ schedule: 'every 5 minutes', timeZone: 'Africa/Johan
   for (const d of reds.docs) {
     const x = d.data();
     const due = x.escalatedAt ? now - x.escalatedAt >= RED_MS - 60e3 : now - x.created >= RED_MS;
-    if (x.firstResponseAt || !due) continue;
+    if (x.firstResponseAt || !due || x.demo || x.example) continue;   // demos and examples never raise the alarm
     to = to || (st.oncall ? [st.oncall.id] : await staffIds(true));   // nobody on call (e.g. sent from a draft): the consultants
     await d.ref.update({ escalatedAt: now });
     await push(to, 'RED referral unanswered', x.reason + ' - waiting ' + Math.round((now - x.created) / 60000) + ' min', d.id, true);

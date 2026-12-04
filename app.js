@@ -44,7 +44,7 @@ function summary(x, rd, uid) {
   return { id: x.id, created: x.created, triage: x.triage, status: x.status, patient: x.patientName + ' ' + x.patientSurname,
     idNumber: String(x.idNumber || ''), folderNumber: String(x.folderNumber || ''), reason: x.reason, referrer: x.referrer, referrerInstitution: x.referrerInstitution,
     assignee: x.assignee, assigneeId: x.assigneeId, oncall: x.oncall, firstResponseAt: x.firstResponseAt, lastMsgAt: x.lastMsgAt, lastMsg: x.lastMsg,
-    lastFrom: !x.lastFromId ? '' : x.lastFromId === uid ? 'me' : 'them', sex: x.sex, age: x.age, mine: involved(x, uid), example: !!x.example,
+    lastFrom: !x.lastFromId ? '' : x.lastFromId === uid ? 'me' : 'them', sex: x.sex, age: x.age, mine: involved(x, uid), example: !!x.example, demo: !!x.demo,
     unread: !!x.lastMsgAt && x.lastMsgAt > (rd.r || 0) && x.lastFromId !== uid, archived: !!rd.a && rd.a >= (x.lastMsgAt || x.created) };
 }
 // who may do what (the server checks the same before every change)
@@ -52,8 +52,8 @@ function access(ref, me, st) {
   const parts = [ref.referrerId, ref.assigneeId, ...(ref.participants || [])].filter((x, i, a) => x && a.indexOf(x) === i);
   const isPart = parts.includes(me.id), isOncall = !!(st.oncall && st.oncall.id === me.id);
   return { parts, isPart, isOncall,
-    message: me.role === 'referrer' ? ref.referrerId === me.id : me.role === 'consultant' || isPart || (RECEIVERS.includes(me.role) && isOncall && ref.status === 'sent'),
-    intervene: me.role === 'consultant' && !isPart, outcome: RECEIVERS.includes(me.role) && (isPart || (isOncall && ref.status === 'sent') || me.role === 'consultant') };
+    message: me.role === 'referrer' ? ref.referrerId === me.id : me.role === 'consultant' || isPart || (RECEIVERS.includes(me.role) && ref.demo) || (RECEIVERS.includes(me.role) && isOncall && ref.status === 'sent'),
+    intervene: me.role === 'consultant' && !isPart, outcome: RECEIVERS.includes(me.role) && (isPart || (isOncall && ref.status === 'sent') || me.role === 'consultant' || !!ref.demo) };
 }
 // the open chat: ticks on my messages from the others' read / received times on the referral
 function makeThread(raw, me, st) {
@@ -86,7 +86,7 @@ async function patientHistory(ref) {   // the same patient = same SA ID, passpor
   await Promise.all(['idNumber', 'docNumber', 'folderNumber'].map(async k => {
     const v = String(ref[k] || '').trim();
     if (v.length < 4) return;
-    (await getDocs(query(collection(db, 'referrals'), where(k, '==', v), limit(20)))).docs.forEach(x => { if (x.id !== ref.id) seen.set(x.id, { id: x.id, ...x.data() }); });
+    (await getDocs(query(collection(db, 'referrals'), where(k, '==', v), limit(20)))).docs.forEach(x => { if (x.id !== ref.id && !x.get('demo') && !x.get('example')) seen.set(x.id, { id: x.id, ...x.data() }); });
   }));
   return [...seen.values()].sort((a, b) => b.created - a.created);
 }
@@ -98,6 +98,7 @@ function useHash() {
 }
 
 const go = h => { location.hash = h; };
+const tagOf = r => r.example ? html` <span class="ex-tag">EXAMPLE</span>` : r.demo ? html` <span class="ex-tag">DEMO</span>` : '';
 const TZ = 'Africa/Johannesburg', saDay = t => new Date(t).toLocaleDateString('en-CA', { timeZone: TZ });   // YYYY-MM-DD in SA
 const fmt = ts => {
   if (!ts) return '';
@@ -350,6 +351,7 @@ function Main({ user }) {
   const t = raw && raw.id === openId ? makeThread(raw, d.me, d.status) : null;
   const page = openId ? html`<${Thread} ...${props} id=${openId} t=${t} setT=${() => {}} />`
     : hash === '#/new' ? html`<${NewReferral} ...${props} />`
+    : hash === '#/demo' ? html`<${NewReferral} ...${props} demo=${true} key="demo" />`
     : hash === '#/oncall' ? html`<${OnCall} ...${props} />`
     : hash === '#/approvals' ? html`<${Approvals} ...${props} />`
     : hash === '#/me' ? html`<${Me} ...${props} />`
@@ -385,7 +387,7 @@ function Item({ r, onSwipe }) {
   const link = html`<a class=${'item ' + r.triage + (isEsc(r) ? ' esc' : '') + (r.unread ? ' unread' : '')} href=${'#/r/' + r.id}
     onClick=${e => { if (Date.now() - swiped.current < 700) e.preventDefault(); }} style=${dx ? { transform: `translateX(${dx}px)`, transition: 'none' } : null}>
     <div class="grow">
-      <div class="row"><b>${r.patient}${r.example ? html` <span class="ex-tag">EXAMPLE</span>` : ''}</b><small class="muted">${fmt(r.lastMsgAt || r.created)}</small></div>
+      <div class="row"><b>${r.patient}${tagOf(r)}</b><small class="muted">${fmt(r.lastMsgAt || r.created)}</small></div>
       <div class="muted ell">${r.sex ? r.sex[0] + ' ' + (r.age || '').replace(/ years.*/, 'y').replace(/ months/, 'mo') + ' · ' : ''}${r.reason}</div>
       <div class="row"><small>${isEsc(r) ? html`<b class="red-t">Unanswered ${Math.floor((Date.now() - r.created) / 60000)} min</b>` : STATUS_LABEL[r.status]}${r.assignee ? ' · ' + r.assignee.split(' (')[0] : ''}</small>
         ${r.unread ? html`<b class="st new">● New</b>` : r.lastFrom === 'them' ? html`<span class="st replied">↩ Replied</span>` : r.lastFrom === 'me' ? html`<span class="st sent">✓ Sent</span>` : ''}</div>
@@ -453,6 +455,7 @@ function List({ d, sync }) {
       ${d.status.online || draftOk
         ? html`<a class="btn big" href="#/new">${draft && draft.startedAt ? 'Continue draft referral' : '+ New referral'}</a>`
         : html`<button class="btn big" disabled>Not accepting referrals</button>`}
+      <a class="link center-link" href="#/demo">Show how it works: send a demo referral</a>
       <h3 class="list-h">My referrals${n ? html` <b class="badge">${n}</b>` : ''}</h3>
       ${seg('arch', [[false, 'Active'], [true, 'Archived']])}
       ${refs.length ? refs.map(r => html`<${Item} key=${r.id} r=${r} onSwipe=${archive} />`)
@@ -476,6 +479,7 @@ function List({ d, sync }) {
 
   return html`<main>
     <${PushBanner} />
+    <a class="btn alt" href="#/demo">+ Demo referral</a>
     ${seg('tab', [['mine', 'My patients', unread(d.refs.filter(r => r.mine && !r.archived))], ['practice', 'Practice patients', waiting]])}
     <form class="search" onSubmit=${searchOld}>
       <input type="search" placeholder="Search name, ID, folder no., referrer…" value=${p.q} onInput=${e => { upd({ q: e.target.value }); setOlder(null); }} />
@@ -738,7 +742,7 @@ function Thread({ d, id, t, setT, sync }) {
     <div class="thead">
       <a href="#" class="back">‹</a>
       <i class=${'dot ' + r.triage}></i>
-      <div class="grow"><b>${r.patientName} ${r.patientSurname}${r.example ? html` <span class="ex-tag">EXAMPLE</span>` : ''}</b><br /><small>${TRIAGE_INFO[r.triage].label} · ${STATUS_LABEL[r.status]}</small>
+      <div class="grow"><b>${r.patientName} ${r.patientSurname}${tagOf(r)}</b><br /><small>${TRIAGE_INFO[r.triage].label} · ${STATUS_LABEL[r.status]}</small>
         <button type="button" class="link print-btn" onClick=${printRef}>Print</button></div>
       ${(() => { const s = d.refs.find(x => x.id === r.id), on = !(s && s.archived);
         return html`<button type="button" class="btn alt sm" title=${on ? 'Hide from your active list until there is a new message' : ''}
@@ -830,7 +834,7 @@ const STEPS = ['Your details', 'Patient', 'Triage', 'Clinical'];
 const LATER = { referrerConfirmed: 0, triage: 2, reason: 2, vaRight: 3, vaLeft: 3, vaRightNote: 3, vaLeftNote: 3, eyeR: 3, eyeL: 3, clinicalSummary: 3, questions: 3, files: 3 };
 const stepOf = f => f in LATER ? LATER[f] : 1;   // every other field is on the Patient step
 
-function NewReferral({ d, sync }) {
+function NewReferral({ d, sync, demo }) {
   const [data, setData] = useState(null), [startedAt, setStartedAt] = useState(null), [D, setDrain] = useState(null);
   const [err, setErr] = useState(''), [busy, setBusy] = useState(''), [saved, setSaved] = useState(''), [editMe, setEditMe] = useState(false);
   const [errField, setErrField] = useState('');   // the box the error is about: outlined red and scrolled to
@@ -839,13 +843,14 @@ function NewReferral({ d, sync }) {
   const sendId = useRef('ref' + Date.now().toString(36));   // same id on every Send tap: a referral is only ever saved once
   const loaded = useRef(false), sending = useRef(false), saveT = useRef(null), focusEl = useRef(el => el && el.focus()).current;   // stable ref: focuses once when the box appears
   useEffect(() => {
-    draftGet().then(r => { setData(r.data || { files: [], step: 0 }); setStartedAt(r.startedAt || null); });
+    if (demo) setData({ files: [], step: 0, demo: true });   // a demo starts empty and is never saved as a draft
+    else draftGet().then(r => { setData(r.data || { files: [], step: 0 }); setStartedAt(r.startedAt || null); });
     drainage().then(setDrain);
   }, []);
   useEffect(() => {   // autosave the draft to the cloud
     if (!data) return;
     if (!loaded.current) { loaded.current = true; return; }
-    if (sending.current) return;
+    if (sending.current || demo) return;
     const t = saveT.current = setTimeout(() => !sending.current && draftSave(data).then(r => { setStartedAt(r.startedAt); setSaved('Draft saved ' + fmt(Date.now())); })
       .catch(() => setSaved('⚠ Draft not saved yet (no signal?). It retries when you type.')), 1200);
     return () => clearTimeout(t);
@@ -857,7 +862,7 @@ function NewReferral({ d, sync }) {
 
   if (!data) return html`<main class="center muted">Loading…</main>`;
   const online = d.status.online, within = startedAt && Date.now() - startedAt < 864e5;
-  if (!online && !within) return html`<main><div class="alert">${withTel(d.status.message)}</div>
+  if (!online && !within && !demo) return html`<main><div class="alert">${withTel(d.status.message)}</div>
     ${startedAt && html`<p>Your draft is older than 24 hours and can't be sent while referrals are offline.</p>
       <button class="btn alt" onClick=${() => draftDiscard().then(() => go(''))}>Discard draft</button>`}</main>`;
 
@@ -1057,7 +1062,8 @@ function NewReferral({ d, sync }) {
   ];
 
   return html`<main>
-    <h2>New referral to GSH Ophthalmology</h2>
+    <h2>${demo ? 'Demo referral' : 'New referral to GSH Ophthalmology'}</h2>
+    ${demo && html`<div class="alert"><b>Practice only: not a real patient.</b> A demo referral can be sent at any hour. It is tagged DEMO, any GSH doctor can answer it, and it is left out of the statistics.</div>`}
     ${!online && html`<div class="alert">Referrals are offline, but you started this one ${fmt(startedAt)}: you can still send it until ${fmt(startedAt + 864e5)}.</div>`}
     <ol class="steps">${STEPS.map((s, i) => html`<li class=${i === step ? 'on' : i < step ? 'done' : ''}
       onClick=${() => i < step && goStep(i)}>${s}</li>`)}</ol>

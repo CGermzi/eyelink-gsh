@@ -5,6 +5,8 @@ const { onSchedule } = require('firebase-functions/v2/scheduler');
 const { setGlobalOptions } = require('firebase-functions/v2');
 const admin = require('firebase-admin');
 const fs = require('fs'), path = require('path'), crypto = require('crypto');
+const { AsyncLocalStorage } = require('async_hooks');
+const quietStore = new AsyncLocalStorage();   // test accounts (@example.com) never notify real people
 
 admin.initializeApp();
 const db = admin.firestore(), fauth = admin.auth(), bucket = admin.storage().bucket(), FV = admin.firestore.FieldValue;
@@ -130,6 +132,7 @@ const onCallOrAdmin = (u, st) => { if (!isAdmin(u) && !(st.oncall && st.oncall.i
 
 // ---------- push ----------
 async function push(uids, title, body, refId, urgent) {
+  if ((quietStore.getStore() || {}).quiet) return [];   // request made by a test account
   uids = uniq(uids || []);
   if (!uids.length) return [];
   const docs = await db.getAll(...uids.map(id => db.doc('tokens/' + id))), list = [];
@@ -677,7 +680,8 @@ const AUTHED = {
   }
 };
 
-exports.api = onCall({ cors: [/^https:\/\/cgermzi\.github\.io$/, /^http:\/\/localhost(:\d+)?$/, /^http:\/\/127\.0\.0\.1(:\d+)?$/] }, async req => {
+const runAs = (tk, fn) => quietStore.run({ quiet: /@example\.com$/i.test(String((tk || {}).email || '')) }, fn);
+exports.api = onCall({ cors: [/^https:\/\/cgermzi\.github\.io$/, /^http:\/\/localhost(:\d+)?$/, /^http:\/\/127\.0\.0\.1(:\d+)?$/] }, async req => runAs(req.auth && req.auth.token, async () => {
   const r = req.data || {}, a = String(r.action || '');
   try {
     if (Object.prototype.hasOwnProperty.call(PUBLIC, a)) return await PUBLIC[a](r);
@@ -714,7 +718,7 @@ exports.api = onCall({ cors: [/^https:\/\/cgermzi\.github\.io$/, /^http:\/\/loca
     console.error(a, e);
     throw new HttpsError('internal', e.message || String(e));
   }
-});
+}));
 
 // ---------- every 5 minutes: settings from the Sheet, roster, RED escalation ----------
 function easter(y) {   // anonymous Gregorian algorithm (month is 0-based)

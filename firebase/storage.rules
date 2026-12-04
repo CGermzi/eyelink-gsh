@@ -9,6 +9,7 @@ service firebase.storage {
     match /up/{uid}/{fileId} {
       allow create: if ok() && request.auth.uid == uid && request.resource.size > 0 && request.resource.size < 25 * 1024 * 1024
         && request.resource.contentType.matches('image/(jpeg|png|gif|webp|heic|heif)|video/.*|application/pdf');
+      allow delete: if ok() && request.auth.uid == uid;   // your own upload (e.g. a photo added by mistake before sending)
       allow read: if ok() && (staff() || request.auth.uid == uid
         || (resource.metadata != null && resource.metadata.viewers != null && request.auth.uid in resource.metadata.viewers.split(',')));
     }

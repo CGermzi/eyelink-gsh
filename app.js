@@ -1331,7 +1331,7 @@ function Cols({ rows, every = 1 }) {   // single-series columns; tooltip on each
   return html`<div class="cols" role="img" aria-label=${rows.map(r => r[0] + ' ' + r[1]).join(', ')}>${rows.map(([k, v], i) => html`<div class="col" title=${k + ': ' + v}>
     <span class="col-bar"><i style=${{ height: Math.max(v ? 2 : 0, 100 * v / max) + '%' }}></i></span>
     <span class="col-k">${i % every ? '' : k}</span></div>`)}</div>
-    <small class="muted">Peak ${max}. Hover or tap a column for its value.</small>`;
+    <small class="muted">${rows.some(r => r[1]) ? `Peak ${max}. Hover or tap a column for its value.` : 'No referrals in this period.'}</small>`;
 }
 
 const Tile = (label, value, sub) => html`<div class="tile"><small>${label}</small><b>${value}</b>${sub && html`<small class="muted">${sub}</small>`}</div>`;

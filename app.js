@@ -834,6 +834,13 @@ const STEPS = ['Your details', 'Patient', 'Triage', 'Clinical'];
 const LATER = { referrerConfirmed: 0, triage: 2, reason: 2, vaRight: 3, vaLeft: 3, vaRightNote: 3, vaLeftNote: 3, eyeR: 3, eyeL: 3, clinicalSummary: 3, questions: 3, files: 3 };
 const stepOf = f => f in LATER ? LATER[f] : 1;   // every other field is on the Patient step
 
+const DEMO_SAMPLE = {   // made-up patient for demo referrals (the ID number is the well-known sample 8001015009087)
+  referrerConfirmed: true, patientName: 'Thabo', patientSurname: 'Mokoena (demo)', idNumber: '8001015009087', sex: 'Male', folderNumber: 'NEW',
+  patientPhone: '082 123 4567', address: '12 Main Road', suburb: 'Observatory', occupation: 'Bus driver',
+  triage: 'yellow', reason: 'Red painful eye', vaRight: '6/18', vaLeft: '6/6',
+  clinicalSummary: 'Right eye red, painful and light-sensitive for 2 days. No trauma. Circumcorneal injection, no hypopyon, cornea clear on fluorescein. IOP R 18, L 16 (iCare). No previous eye history.',
+  questions: 'Please assess for anterior uveitis and advise on treatment.'
+};
 function NewReferral({ d, sync, demo }) {
   const [data, setData] = useState(null), [startedAt, setStartedAt] = useState(null), [D, setDrain] = useState(null);
   const [err, setErr] = useState(''), [busy, setBusy] = useState(''), [saved, setSaved] = useState(''), [editMe, setEditMe] = useState(false);
@@ -843,8 +850,11 @@ function NewReferral({ d, sync, demo }) {
   const sendId = useRef('ref' + Date.now().toString(36));   // same id on every Send tap: a referral is only ever saved once
   const loaded = useRef(false), sending = useRef(false), saveT = useRef(null), focusEl = useRef(el => el && el.focus()).current;   // stable ref: focuses once when the box appears
   useEffect(() => {
-    if (demo) setData({ files: [], step: 0, demo: true });   // a demo starts empty and is never saved as a draft
-    else draftGet().then(r => { setData(r.data || { files: [], step: 0 }); setStartedAt(r.startedAt || null); });
+    if (demo) {   // a demo starts filled in with a sample patient (never saved as a draft) so it can be shown in a minute
+      setData({ ...DEMO_SAMPLE, files: [], step: 0, demo: true });
+      fetch(kitUrl('photo')).then(r => r.blob()).then(b => uploadAll(['R', 'L'].map(e => new File([b], 'example-' + e + '.jpg', { type: 'image/jpeg' }))))
+        .then(([r, l]) => setData(x => ({ ...x, eyeR: (x.eyeR || []).length ? x.eyeR : [r], eyeL: (x.eyeL || []).length ? x.eyeL : [l] }))).catch(() => {});
+    } else draftGet().then(r => { setData(r.data || { files: [], step: 0 }); setStartedAt(r.startedAt || null); });
     drainage().then(setDrain);
   }, []);
   useEffect(() => {   // autosave the draft to the cloud
@@ -1063,7 +1073,7 @@ function NewReferral({ d, sync, demo }) {
 
   return html`<main>
     <h2>${demo ? 'Demo referral' : 'New referral to GSH Ophthalmology'}</h2>
-    ${demo && html`<div class="alert"><b>Practice only: not a real patient.</b> A demo referral can be sent at any hour. It is tagged DEMO, any GSH doctor can answer it, and it is left out of the statistics.</div>`}
+    ${demo && html`<div class="alert"><b>Practice only: not a real patient.</b> A demo referral can be sent at any hour. It is tagged DEMO, any GSH doctor can answer it, and it is left out of the statistics. A sample patient is filled in: change anything, or just tap Next through to Send.</div>`}
     ${!online && html`<div class="alert">Referrals are offline, but you started this one ${fmt(startedAt)}: you can still send it until ${fmt(startedAt + 864e5)}.</div>`}
     <ol class="steps">${STEPS.map((s, i) => html`<li class=${i === step ? 'on' : i < step ? 'done' : ''}
       onClick=${() => i < step && goStep(i)}>${s}</li>`)}</ol>

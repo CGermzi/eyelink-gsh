@@ -35,7 +35,7 @@ const isOwner = u => !!env('OWNER_EMAIL') && u.email === normEmail(env('OWNER_EM
 const normEmail = e => { e = String(e || '').trim().toLowerCase(); return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e) ? e : ''; };
 const fail = (msg, code) => { throw new HttpsError(code || 'failed-precondition', msg); };
 const bad = (msg, field) => { throw new HttpsError('invalid-argument', msg, { field }); };
-const need = (o, keys) => keys.forEach(k => { if (!String(o[k] == null ? '' : o[k]).trim()) bad('Missing: ' + k.replace(/([A-Z])/g, ' $1').toLowerCase(), k); });
+const need = (o, keys) => keys.forEach(k => { if (!clean(o[k])) bad('Missing: ' + k.replace(/([A-Z])/g, ' $1').toLowerCase(), k); });
 const uniq = a => a.filter((x, i) => x && a.indexOf(x) === i);
 const hex = n => crypto.randomBytes(n).toString('hex');
 const sast = t => new Date((t || Date.now()) + 2 * 3600e3);   // read with getUTC*: South Africa has no daylight saving
@@ -82,7 +82,8 @@ async function user(id, fresh) {
 const pub = u => ({ id: u.id, name: displayName(u), first: u.name, surname: u.surname, role: u.role, email: u.email, phone: u.phone, institution: u.institution,
   profession: u.profession, hpcsa: u.hpcsa, degree: u.degree, about: u.about, photo: u.photo, callMe: u.callMe, admin: isAdmin(u) });
 async function claims(u) {   // rules read these instead of the user document
-  await fauth.setCustomUserClaims(u.id, { role: u.role, active: u.status === 'active', admin: isAdmin(u) });
+  await fauth.setCustomUserClaims(u.id, { role: u.role, active: u.status === 'active', admin: isAdmin(u) })
+    .catch(e => { if (e.code !== 'auth/user-not-found') throw e; });   // the login was deleted: the profile status is what counts
 }
 async function phoneTaken(phone, uid) {
   const q = await db.collection('users').where('phone', '==', phone).get();
@@ -304,21 +305,22 @@ const AUTHED = {
       r = { ...j.user, callMe: j.user.callMe || (j.user.name + ' ' + j.user.surname) };
     }
     const phone = normPhone(r.phone), staff = !!r.staffRole, owner = !!email && email === normEmail(env('OWNER_EMAIL'));
-    // a pre-approved invite (cell + surname) is used up in the same transaction that finds it, so it can never approve two people
-    const invRef = db.doc('config/invites');
-    const inv = owner || !phone ? null : await db.runTransaction(async tx => {
-      const list = ((await tx.get(invRef)).data() || {}).list || [];
-      const i = list.findIndex(x => !x.usedBy && x.phone === phone && invKey(x.surname) === invKey(r.surname));
-      if (i < 0) return null;
-      list[i] = { ...list[i], usedBy: uid };
-      tx.update(invRef, { list });
-      return list[i];
-    });
+    // a pre-approved invite (cell + surname): found now, used up (in a transaction) only after the form passes every check
+    const invRef = db.doc('config/invites'), matches = x => !x.usedBy && x.phone === phone && invKey(x.surname) === invKey(r.surname);
+    let inv = owner || !phone ? null : ((((await invRef.get()).data() || {}).list || []).find(matches) || null);
     const legacy = isRole(legacyRole) || legacyRole === 'referrer' ? legacyRole : '';   // approved in the old EyeLink (from the Sheet only)
     need(r, ['name', 'surname', 'callMe'].concat(staff || owner || inv || (legacy && legacy !== 'referrer') ? [] : ['institution', 'profession']));
     if (!phone) bad('Enter a valid cell number', 'phone');
     if (staff && !inv && !isRole(r.staffRole)) bad('Pick your role', 'staffRole');
     if (await phoneTaken(phone, uid)) bad('This cell number already belongs to another EyeLink account. Use Forgot password, or contact support.', 'phone');
+    if (inv) inv = await db.runTransaction(async tx => {   // so it can never approve two people
+      const list = ((await tx.get(invRef)).data() || {}).list || [];
+      const i = list.findIndex(matches);
+      if (i < 0) fail('This pre-approved invite has just been used. Contact support.');
+      list[i] = { ...list[i], usedBy: uid };
+      tx.update(invRef, { list });
+      return list[i];
+    });
     const u = { id: uid, created: Date.now(), email, name: clean(r.name), surname: clean(r.surname), callMe: clean(r.callMe, 40),
       role: owner ? 'consultant' : legacy || (inv ? (isRole(inv.role) ? inv.role : 'registrar') : staff ? r.staffRole : 'referrer'),
       phone, hpcsa: clean(r.hpcsa), degree: clean(r.degree), about: clean(r.about, 1000), photo: '',
@@ -430,8 +432,10 @@ const AUTHED = {
     }
     let id = newRefId();
     const ref = { id, referrerId: u.id };
-    const tag = async (list, eye) => (await attach(fileList(list).map(f => f.id), ref, u)).map(f => eye ? { ...f, eye } : f);
-    const files = (await Promise.all([tag(d.eyeR, 'R'), tag(d.eyeL, 'L'), tag(d.files)])).flat();
+    const ids = uniq([...fileList(d.eyeR), ...fileList(d.eyeL), ...fileList(d.files)].map(f => f.id));
+    const byId = new Map((await attach(ids, ref, u)).map((f, i) => [ids[i], f]));   // each photo attached once
+    const tag = (list, eye) => fileList(list).map(f => byId.get(f.id)).filter(Boolean).map(f => eye ? { ...f, eye } : f);
+    const files = [...tag(d.eyeR, 'R'), ...tag(d.eyeL, 'L'), ...tag(d.files)].filter((f, i, a) => a.findIndex(x => x.path === f.path && x.eye === f.eye) === i);
     const isImg = f => /^image\//.test(f.mime);
     if (!files.some(f => f.eye === 'R' && isImg(f))) bad('Add a close-up photo of the right eye', 'eyeR');
     if (!files.some(f => f.eye === 'L' && isImg(f))) bad('Add a close-up photo of the left eye', 'eyeL');
@@ -636,7 +640,7 @@ const AUTHED = {
     if (isOwner(t)) fail("The owner's account can't be removed");
     await db.doc('users/' + t.id).update({ status: 'revoked' });
     await claims({ ...t, status: 'revoked' });
-    await fauth.revokeRefreshTokens(t.id);
+    await fauth.revokeRefreshTokens(t.id).catch(e => { if (e.code !== 'auth/user-not-found') throw e; });
     ucache.delete(t.id);
     const st = await status();
     if (st.oncall && st.oncall.id === t.id) await setStatus({ oncallId: '' });
@@ -685,7 +689,7 @@ exports.api = onCall({ cors: [/^https:\/\/cgermzi\.github\.io$/, /^http:\/\/loca
     if (u.status === 'pending') throw new HttpsError('permission-denied', 'PENDING');
     if (u.status !== 'active') throw new HttpsError('unauthenticated', 'AUTH');
     if (ONCE[a] && r.rid) {
-      const k = db.doc('once/' + u.id + '_' + clean(r.rid, 40).replace(/\W/g, ''));
+      const k = db.doc('once/' + u.id + '_' + a + '_' + clean(r.rid, 40).replace(/\W/g, ''));
       let prev = await db.runTransaction(async tx => {
         const d = await tx.get(k);
         if (d.exists && (!d.get('busy') || Date.now() - d.get('at') < 120e3)) return d.data();
@@ -790,7 +794,7 @@ exports.tick = onSchedule({ schedule: 'every 5 minutes', timeZone: 'Africa/Johan
 // ---------- nightly: a readable copy in the Google Sheet (Export tabs) ----------
 exports.nightly = onSchedule({ schedule: '0 2 * * *', timeZone: 'Africa/Johannesburg', timeoutSeconds: 540, memory: '512MiB' }, async () => {
   const [refs, users, logs] = await Promise.all([db.collection('referrals').get(), db.collection('users').get(), db.collection('log').orderBy('ts').get()]);
-  const iso = t => t ? new Date(t).toISOString() : '';
+  const iso = t => t ? sast(t).toISOString().slice(0, 16).replace('T', ' ') : '';   // SA time, e.g. 2026-12-04 00:08
   const refCols = ['id', 'created', 'updated', 'triage', 'status', 'referrer', 'referrerInstitution', 'referrerPhone', 'patientName', 'patientSurname', 'idNumber', 'noIdReason', 'foreigner', 'docNumber',
     'dob', 'sex', 'age', 'folderNumber', 'address', 'suburb', 'facility', 'occupation', 'patientPhone', 'reason', 'vaRight', 'vaRightNote', 'vaLeft', 'vaLeftNote', 'clinicalSummary', 'questions',
     'assignee', 'assigneePhone', 'acceptedAt', 'apptDate', 'clinic', 'advice', 'firstResponseAt', 'firstResponder', 'escalatedAt', 'oncall', 'lastMsgAt', 'lastMsg', 'files'];
@@ -798,9 +802,11 @@ exports.nightly = onSchedule({ schedule: '0 2 * * *', timeZone: 'Africa/Johannes
   const cell = (x, k) => times.includes(k) ? iso(x[k]) : k === 'files' ? (x.files || []).map(f => f.name + (f.eye ? ' (' + f.eye + ')' : '')).join(', ') : x[k] == null ? '' : x[k];
   const userCols = ['email', 'displayName', 'name', 'surname', 'role', 'status', 'phone', 'institution', 'profession', 'hpcsa', 'created', 'approvedBy'];
   const msgs = [];
-  const all = (await db.collectionGroup('messages').get()).docs
-    .sort((a, b) => a.ref.parent.parent.id.localeCompare(b.ref.parent.parent.id) || a.get('ts') - b.get('ts'));
-  all.forEach(m => { const x = m.data(); msgs.push([m.ref.parent.parent.id, iso(x.ts), x.sender, x.kind, x.text, (x.files || []).map(f => f.name).join(', ')]); });
+  // each referral's chat, 20 referrals at a time (a year of data stays well inside the time limit)
+  for (let i = 0; i < refs.docs.length; i += 20) {
+    const chats = await Promise.all(refs.docs.slice(i, i + 20).map(d => d.ref.collection('messages').orderBy('ts').get().then(q => [d.id, q.docs])));
+    chats.forEach(([id, docs]) => docs.forEach(m => { const x = m.data(); msgs.push([id, iso(x.ts), x.sender, x.kind, x.text, (x.files || []).map(f => f.name).join(', ')]); }));
+  }
   // ponytail: reads every message nightly; export only the last day's changes once this costs more than a few cents
   await bridge('export', { tabs: {
     'Export Referrals': [refCols, ...refs.docs.map(d => { const x = { id: d.id, ...d.data() }; return refCols.map(k => cell(x, k)); })],

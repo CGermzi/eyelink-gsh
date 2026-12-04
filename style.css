@@ -227,3 +227,6 @@ img.att { cursor: zoom-in; } .example { background: none; border: 0; padding: 0;
 .unas-bar { display: flex; flex-direction: column; gap: 6px; background: #f3eaff; border: 1px solid #c9a8ef; border-radius: 12px; padding: 10px 12px; margin: 8px 0; }
 .unas-bar b { color: #5b2a99; } .unas-bar .btn { align-self: flex-start; background: #7b3fc4; } .unas-bar .row { gap: 8px; }
 @media print { .unas-bar { display: none; } }
+/* nobody on call: referrals still go through and wait (amber, not red) */
+.gsh.wait { background: #fff4e0; color: #7a4a00; } .gsh.wait .led { background: #e69500; }
+.alert.wait { background: #fff4e0; border-color: #f0c98a; color: #6b4200; }

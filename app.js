@@ -107,6 +107,9 @@ const fmt = ts => {
 };
 const showPhone = p => { const m = String(p || '').match(/^\+27(\d{2})(\d{3})(\d{4})$/); return m ? '0' + m[1] + ' ' + m[2] + ' ' + m[3] : String(p || ''); };
 const tel = p => p ? html`<a href=${'tel:' + p}>${showPhone(p)}</a>` : '';
+// nobody on call (and not forced offline): referrals still go through and wait, unassigned, for the team
+const NOBODY = 'Nobody at GSH Ophthalmology is on call right now. You can still send a referral: it will wait unassigned, and the team will respond during working hours. For RED emergencies, phone the ophthalmology registrar on call via the GSH switchboard: 021 404 9111.';
+const canSend = st => st.online || !st.forced;
 const withTel = s => String(s || '').split(/(0\d{2} \d{3} \d{4})/).map((x, i) => i % 2 ? html`<a href=${'tel:' + x.replace(/ /g, '')}>${x}</a>` : x);
 const isEsc = r => r.triage === 'red' && r.status === 'sent' && !r.firstResponseAt && Date.now() - r.created > RED_MS;
 
@@ -367,7 +370,7 @@ function Header({ d, hash }) {
     <div class="bar">
       <a href="#" class="brand"><img src="icon-192.png" alt="" /> EyeLink <span>GSH</span></a>
       ${staff ? html`<a href="#/oncall" class=${'pill ' + (st.online ? 'ok' : 'off')}>
-        ${st.online ? 'Receiving · ' + st.oncall.name.split(' (')[0] : 'Offline'}
+        ${st.online ? 'Receiving · ' + st.oncall.name.split(' (')[0] : st.forced ? 'Offline' : 'Nobody on call'}
       </a>` : html`<a href="#/me" class="whoami"><b>${short(d.me.name)}</b><small>${d.me.institution}</small></a>`}
       <a href="#/me" class=${'me-btn' + (hash === '#/me' ? ' on' : '')} aria-label="My profile" title="My profile"><${Avatar} u=${d.me} size=${36} /></a>
     </div>
@@ -451,9 +454,9 @@ function List({ d, sync }) {
     const n = unread(d.refs.filter(r => !r.archived));
     return html`<main class="home">
       <${PushBanner} />
-      <div class=${'gsh ' + (d.status.online ? 'ok' : 'off')}><span class="led"></span>
-        ${d.status.online ? 'GSH Ophthalmology is receiving referrals' : withTel(d.status.message)}</div>
-      ${d.status.online || draftOk
+      <div class=${'gsh ' + (d.status.online ? 'ok' : canSend(d.status) ? 'wait' : 'off')}><span class="led"></span>
+        ${d.status.online ? 'GSH Ophthalmology is receiving referrals' : canSend(d.status) ? withTel(NOBODY) : withTel(d.status.message)}</div>
+      ${canSend(d.status) || draftOk
         ? html`<a class="btn big" href="#/new">${draft && draft.startedAt ? 'Continue draft referral' : '+ New referral'}</a>`
         : html`<button class="btn big" disabled>Not accepting referrals</button>`}
       <a class="link center-link" href="#/demo">Show how it works: send a demo referral</a>
@@ -891,7 +894,7 @@ function NewReferral({ d, sync, demo }) {
   useEffect(() => { if (errField) toField(); }, [errField, data && data.step]);
 
   if (!data) return html`<main class="center muted">Loading…</main>`;
-  const online = d.status.online, within = startedAt && Date.now() - startedAt < 864e5;
+  const online = canSend(d.status), within = startedAt && Date.now() - startedAt < 864e5;
   if (!online && !within && !demo) return html`<main><div class="alert">${withTel(d.status.message)}</div>
     ${startedAt && html`<p>Your draft is older than 24 hours and can't be sent while referrals are offline.</p>
       <button class="btn alt" onClick=${() => draftDiscard().then(() => go(''))}>Discard draft</button>`}</main>`;
@@ -1094,6 +1097,7 @@ function NewReferral({ d, sync, demo }) {
   return html`<main>
     <h2>${demo ? 'Demo referral' : 'New referral to GSH Ophthalmology'}</h2>
     ${demo && html`<div class="alert"><b>Practice only: not a real patient.</b> A demo referral can be sent at any hour. It is tagged DEMO, any GSH doctor can answer it, and it is left out of the statistics. A sample patient is filled in: change anything, or just tap Next through to Send.</div>`}
+    ${online && !d.status.online && !demo && html`<div class="alert wait">${withTel(NOBODY)}</div>`}
     ${!online && html`<div class="alert">Referrals are offline, but you started this one ${fmt(startedAt)}: you can still send it until ${fmt(startedAt + 864e5)}.</div>`}
     <ol class="steps">${STEPS.map((s, i) => html`<li class=${i === step ? 'on' : i < step ? 'done' : ''}
       onClick=${() => i < step && goStep(i)}>${s}</li>`)}</ol>
@@ -1263,14 +1267,14 @@ function OnCall({ d, sync }) {
 
   return html`<main>
     <div class=${'card status ' + (st.online ? 'ok' : 'off')}>
-      <h2>${st.online ? 'Receiving referrals' : 'Offline: referrals blocked'}</h2>
+      <h2>${st.online ? 'Receiving referrals' : st.forced ? 'Offline: referrals blocked' : 'Nobody on call: referrals wait unassigned'}</h2>
       <p>${st.oncall ? html`On call: <b>${st.oncall.name}</b> ${tel(st.oncall.phone)}` : 'Nobody is on call.'}</p>
       ${st.forced && html`<p>Forced offline by ${st.forced.by} at ${fmt(st.forced.at)}: <b>${st.forced.reason}</b></p>`}
     </div>
 
     ${RECEIVERS.includes(me.role) && !st.oncall && html`<button class="btn big" disabled=${busy} onClick=${() => act('goOnCall')}>Go on call</button>`}
     ${st.oncall && (isMe || cons) && html`<button class="btn big alt" disabled=${busy}
-      onClick=${() => confirm(isMe ? 'Go off call? Referrers cannot send referrals until someone goes on call again.' : 'Take ' + st.oncall.name + ' off call? Referrers cannot send referrals until someone goes on call again.') && act('goOffCall')}>
+      onClick=${() => confirm(isMe ? 'Go off call? New referrals will wait unassigned until someone goes on call again.' : 'Take ' + st.oncall.name + ' off call? New referrals will wait unassigned until someone goes on call again.') && act('goOffCall')}>
       ${isMe ? 'Go off call' : 'Take ' + st.oncall.name.split(' (')[0] + ' off call'}</button>`}
 
     ${(isMe || cons) && html`<form class="card" onSubmit=${form('handover')}>
@@ -1287,7 +1291,7 @@ function OnCall({ d, sync }) {
           <button class="btn alt" disabled=${busy}>Force offline</button>
         </form>`)}
 
-    <p class="muted"><small>You stay on call, day or night, until you go off call or hand over. While nobody is on call, referrers cannot send referrals. Rostered doctors (Roster tab in the sheet) go on call automatically on weekday mornings if nobody is on call yet.</small></p>
+    <p class="muted"><small>You stay on call, day or night, until you go off call or hand over. While nobody is on call, referrals still come in: they wait in Practice patients, unassigned (purple), and the referrer is told the team will respond during working hours. Force offline blocks new referrals completely.</small></p>
   </main>`;
 }
 

@@ -435,7 +435,7 @@ const AUTHED = {
     const fileList = x => arr(x).filter(f => f && typeof f === 'object' && sid(f.id));
     if (!fileList(d.eyeR).length) bad('Add a close-up photo of the right eye', 'eyeR');
     if (!fileList(d.eyeL).length) bad('Add a close-up photo of the left eye', 'eyeL');
-    if (!st.online && !demo) {   // a referral started while open may be finished within 24 h
+    if (st.forced && !demo) {   // forced offline blocks referrals (one started while open may be finished within 24 h); nobody on call does not
       const dr = await db.doc('drafts/' + u.id).get();
       const started = dr.exists ? dr.get('startedAt') : null, ms = started && started.toMillis ? started.toMillis() : +started || 0;
       if (!ms || Date.now() - ms > 864e5) fail(st.message);
@@ -472,12 +472,13 @@ const AUTHED = {
     await db.doc('drafts/' + u.id).delete();
     const auto = await setting('auto_reply');
     if (auto) await addMsg(ref, null, 'system', auto);
+    if (!oc) await addMsg(ref, null, 'system', 'Nobody at GSH Ophthalmology is on call right now, so nobody is looking at this referral yet. It is waiting unassigned, and the team will respond during working hours. For RED emergencies, phone the ophthalmology registrar on call via the GSH switchboard: 021 404 9111.');
     const seen = demo ? [] : await history(ref);
     if (seen.length) await addMsg(ref, null, 'staff', 'Same patient as ' + seen.length + ' earlier referral' + (seen.length > 1 ? 's' : '') + ': ' +
       seen.map(h => h.id + ' (' + dateText(h.created) + ')').join(', ') + '. See Patient referred before above the chat.');
     const seenAt = Date.now();
     await Promise.all([db.doc('reads/' + u.id).set({ [id]: { r: seenAt } }, { merge: true }), R(id).update({ ['readBy.' + u.id]: seenAt })]);
-    if (demo) await push((oc ? [oc.id] : await staffIds(true)).filter(x => x !== u.id), 'DEMO ' + TRIAGE_INFO[d.triage].label + ' referral', ref.reason, id, false);   // on call, else the consultants
+    if (demo) await push((oc ? [oc.id] : []).filter(x => x !== u.id), 'DEMO ' + TRIAGE_INFO[d.triage].label + ' referral', ref.reason, id, false);   // on call, else the consultants
     else await push(oc && oc.id !== u.id ? [oc.id] : [], TRIAGE_INFO[d.triage].label + ' referral', ref.reason, id, d.triage === 'red');
     return { id };
   },

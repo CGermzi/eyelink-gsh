@@ -572,8 +572,8 @@ function Att({ f }) {
   }, [path]);
   if (!url) return html`<span class="att muted">Loading ${f.name}…</span>`;
   if (url === 'error') return html`<span class="att muted">Can't open ${f.name}</span>`;
-  if (/^image\//.test(f.mime)) return html`<img class="att" src=${url} alt=${f.name} onClick=${e => {   // every photo on this screen, so you can swipe between them
-    const all = [...document.querySelectorAll('main img.att')];
+  if (/^image\//.test(f.mime)) return html`<img class=${f.kit ? 'att kit' : 'att'} src=${url} alt=${f.name} onClick=${e => {   // swipe between the photos people sent; toolkit pictures open on their own
+    const all = f.kit ? [e.currentTarget] : [...document.querySelectorAll('main img.att:not(.kit)')];
     openViewer(all.map(i => ({ src: i.src, name: i.alt })), all.indexOf(e.currentTarget));
   }} />`;
   if (/^video\//.test(f.mime)) return html`<video class="att" src=${url} controls playsinline></video>`;
